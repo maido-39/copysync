@@ -29,15 +29,13 @@ use copysync_core::protocol::Targets;
 use copysync_core::{discovery, e2e, pairing, Config};
 
 use copysync_ipc::{
-    socket_label, ClipInfo, Event, FoundServer, HistRow, Outbound, Request, Response,
-    RosterDevice as IpcRoster, Status as IpcStatus,
+    socket_display, socket_name, ClipInfo, Event, FoundServer, HistRow, Outbound, Request,
+    Response, RosterDevice as IpcRoster, Status as IpcStatus,
 };
 
 use interprocess::local_socket::tokio::prelude::*;
 use interprocess::local_socket::tokio::Stream as TokioStream;
-use interprocess::local_socket::{
-    prelude::*, GenericNamespaced, ListenerOptions, Stream as SyncStream,
-};
+use interprocess::local_socket::{prelude::*, ListenerOptions, Stream as SyncStream};
 
 // ----------------------------------------------------------------- debug log
 //
@@ -470,7 +468,14 @@ impl Engine {
                 }
 
                 let state = this.state.engine_state();
-                let cfg_run = cfg.clone();
+                // Re-read the config for EVERY launch: a token rotation during the
+                // previous run is persisted on disk only. Relaunching from the
+                // start-time snapshot would hello with the retired token → an
+                // unauthorized loop until the daemon restarts.
+                let cfg_run = Config::load(&this.state.cfg_path).unwrap_or_else(|e| {
+                    tlog("warn", format!("engine relaunch: config reload failed ({e}); using start-time snapshot"));
+                    cfg.clone()
+                });
                 let inner: JoinHandle<()> =
                     tokio::spawn(async move { engine::run(cfg_run, state, emit, rx).await });
                 // If THIS supervisor is aborted (re-pair / Shutdown) while parked on
@@ -803,13 +808,40 @@ fn send_cmd(engine: &Arc<Engine>, cmd: Cmd) -> Outbound {
 // ----------------------------------------------------------------- IPC server
 
 async fn serve(engine: Arc<Engine>) -> Result<()> {
-    let name = socket_label().to_ns_name::<GenericNamespaced>()?;
-    let listener = ListenerOptions::new()
-        .name(name)
-        .create_tokio()
-        .context("bind local socket (is another agent already running?)")?;
-    eprintln!("copysync-agent: listening on {}", socket_label());
-    dlog(&format!("IPC listening on {}", socket_label()));
+    let name = socket_name()?;
+    #[cfg(unix)]
+    copysync_ipc::prepare_socket_dir().context("prepare private IPC socket directory")?;
+    let listener = match ListenerOptions::new().name(name.clone()).create_tokio() {
+        Ok(l) => l,
+        #[cfg(unix)]
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            // A filesystem socket outlives a crashed agent. Distinguish "another
+            // agent is alive" (single-instance: bail) from "stale file" (reclaim).
+            if SyncStream::connect(name.clone()).is_ok() {
+                return Err(anyhow::anyhow!("another copysync-agent is already running"));
+            }
+            dlog("IPC: reclaiming stale socket file from a previous agent");
+            let _ = std::fs::remove_file(copysync_ipc::socket_path());
+            ListenerOptions::new()
+                .name(name.clone())
+                .create_tokio()
+                .context("bind local socket")?
+        }
+        Err(e) => {
+            return Err(e).context("bind local socket (is another agent already running?)")
+        }
+    };
+    #[cfg(unix)]
+    {
+        // Belt and braces on top of the 0700 directory.
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            copysync_ipc::socket_path(),
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
+    eprintln!("copysync-agent: listening on {}", socket_display());
+    dlog(&format!("IPC listening on {}", socket_display()));
     loop {
         match listener.accept().await {
             Ok(conn) => {
@@ -1015,7 +1047,7 @@ fn run_serve() -> Result<()> {
 /// control surface for the daemon (no GUI needed).
 fn client_send(req: &Request) -> Result<()> {
     use std::io::{BufRead, BufReader as SyncBufReader, Write};
-    let name = socket_label().to_ns_name::<GenericNamespaced>()?;
+    let name = socket_name()?;
     let conn = SyncStream::connect(name).context("connect to agent (is it running?)")?;
     let mut reader = SyncBufReader::new(conn);
     reader
@@ -1031,7 +1063,7 @@ fn client_send(req: &Request) -> Result<()> {
 /// Subscribe and stream every pushed event until killed (live debug feed).
 fn client_watch() -> Result<()> {
     use std::io::{BufRead, BufReader as SyncBufReader, Write};
-    let name = socket_label().to_ns_name::<GenericNamespaced>()?;
+    let name = socket_name()?;
     let conn = SyncStream::connect(name).context("connect to agent (is it running?)")?;
     let mut reader = SyncBufReader::new(conn);
     reader

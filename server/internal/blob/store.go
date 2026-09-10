@@ -46,14 +46,26 @@ func NewFsBlobStore(dataDir string) (*FsBlobStore, error) {
 	return &FsBlobStore{root: root}, nil
 }
 
-func (s *FsBlobStore) pathFor(id string) string {
+// pathFor maps a content address to its on-disk location. ok is false for a
+// malformed id so no caller ever builds a path from untrusted input: a short id
+// would panic on h[:2], and a crafted one ("sha256:../tls/key.pem") would escape
+// the blob root — ids reach here from persisted records the hub wrote from
+// client-supplied clip frames, not only from the validated HTTP routes.
+func (s *FsBlobStore) pathFor(id string) (string, bool) {
+	if !ValidID(id) {
+		return "", false
+	}
 	h := hexOf(id)
-	return filepath.Join(s.root, h[:2], h)
+	return filepath.Join(s.root, h[:2], h), true
 }
 
 // Has reports whether a blob exists, returning its size.
 func (s *FsBlobStore) Has(id string) (int64, bool) {
-	fi, err := os.Stat(s.pathFor(id))
+	p, ok := s.pathFor(id)
+	if !ok {
+		return 0, false
+	}
+	fi, err := os.Stat(p)
 	if err != nil {
 		return 0, false
 	}
@@ -98,7 +110,7 @@ func (s *FsBlobStore) Put(id string, r io.Reader, maxBytes int64) (int64, error)
 	if hex.EncodeToString(h.Sum(nil)) != hexOf(id) {
 		return 0, ErrHashMismatch
 	}
-	dst := s.pathFor(id)
+	dst, _ := s.pathFor(id) // id already validated above
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return 0, err
 	}
@@ -110,7 +122,11 @@ func (s *FsBlobStore) Put(id string, r io.Reader, maxBytes int64) (int64, error)
 
 // Open returns a seekable reader for a blob's bytes (caller must Close).
 func (s *FsBlobStore) Open(id string) (io.ReadSeekCloser, int64, error) {
-	f, err := os.Open(s.pathFor(id))
+	p, ok := s.pathFor(id)
+	if !ok {
+		return nil, 0, ErrNotFound
+	}
+	f, err := os.Open(p)
 	if err != nil {
 		return nil, 0, ErrNotFound
 	}
@@ -122,9 +138,15 @@ func (s *FsBlobStore) Open(id string) (io.ReadSeekCloser, int64, error) {
 	return f, fi.Size(), nil
 }
 
-// Delete removes a blob's bytes (best effort; missing is not an error).
+// Delete removes a blob's bytes (best effort; missing is not an error). A
+// malformed id has no file to remove, so it is a no-op — the GC then drops the
+// stale metadata entry, which self-heals a record written before validation.
 func (s *FsBlobStore) Delete(id string) error {
-	if err := os.Remove(s.pathFor(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	p, ok := s.pathFor(id)
+	if !ok {
+		return nil
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

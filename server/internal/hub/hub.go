@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/syaro/copysync/internal/blob"
 	"github.com/syaro/copysync/internal/config"
 	"github.com/syaro/copysync/internal/model"
 	"github.com/syaro/copysync/internal/protocol"
@@ -522,6 +523,15 @@ func (h *Hub) handleEvict(id model.DeviceID) {
 }
 
 func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
+	// BlobID is client-controlled, gets persisted (SetBlobACL), and is later used
+	// by the blob GC as a filesystem path component. Reject anything that is not
+	// a well-formed content address before it reaches any of that: a short id
+	// would crash-loop housekeeping, a crafted one could delete files outside
+	// the blob root (the TLS key → every device must re-pair).
+	if ev.BlobID != "" && !blob.ValidID(string(ev.BlobID)) {
+		h.log.Warn("rejected clip with malformed blob id", "device", ev.OriginDevice)
+		return RouteResult{Status: protocol.AckRejected}
+	}
 	// Read settings from the atomic snapshot, not the store: this runs on the hub
 	// Run goroutine, so a per-route disk read would serialize every client behind
 	// bbolt I/O. The snapshot is refreshed on save (RefreshSettings).

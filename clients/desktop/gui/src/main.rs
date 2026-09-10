@@ -35,11 +35,11 @@ use egui::{Color32, LayerId, Margin, Rounding, Stroke};
 use egui::epaint::Shadow;
 
 use copysync_ipc::{
-    socket_label, Event, FoundServer, HistRow, Outbound, Request, Response, RosterDevice, Status,
+    socket_name, Event, FoundServer, HistRow, Outbound, Request, Response, RosterDevice, Status,
 };
 
 use interprocess::local_socket::prelude::*;
-use interprocess::local_socket::{GenericNamespaced, Stream};
+use interprocess::local_socket::Stream;
 
 // ============================================================ crash/debug log
 //
@@ -168,7 +168,7 @@ use tray_icon::{
 
 /// Open a fresh socket connection, or `Err` if the agent isn't listening.
 fn connect() -> Result<Stream> {
-    let name = socket_label().to_ns_name::<GenericNamespaced>()?;
+    let name = socket_name()?;
     Ok(Stream::connect(name)?)
 }
 

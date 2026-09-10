@@ -73,6 +73,41 @@ func TestValidID(t *testing.T) {
 	}
 }
 
+// A malformed id persisted by an older server (or injected over the wire) must
+// neither panic (short id → h[:2]) nor resolve to a path outside the blob root.
+func TestMalformedIDIsInert(t *testing.T) {
+	fs, _ := blob.NewFsBlobStore(t.TempDir())
+	for _, id := range []string{"", "x", "sha256:", "sha256:./../tls/key.pem", "../../etc/passwd"} {
+		if _, ok := fs.Has(id); ok {
+			t.Fatalf("Has(%q) = true", id)
+		}
+		if _, _, err := fs.Open(id); !errors.Is(err, blob.ErrNotFound) {
+			t.Fatalf("Open(%q) err = %v, want ErrNotFound", id, err)
+		}
+		if err := fs.Delete(id); err != nil {
+			t.Fatalf("Delete(%q) err = %v, want nil (no-op)", id, err)
+		}
+	}
+}
+
+// RunGC self-heals a metadata entry whose id is malformed: no panic, the entry
+// is dropped, and no file outside the store is touched.
+func TestRunGCDropsMalformedEntry(t *testing.T) {
+	dir := t.TempDir()
+	fs, _ := blob.NewFsBlobStore(dir)
+	bad := model.BlobID("sha256:./../victim")
+	meta := &fakeMeta{
+		entries: map[model.BlobID]model.BlobEntry{bad: {ID: bad}},
+		pinned:  map[model.BlobID]struct{}{},
+	}
+	if _, err := blob.RunGC(fs, meta, blob.GCConfig{Now: time.Now(), BlobTTL: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := meta.entries[bad]; ok {
+		t.Fatal("malformed entry should have been dropped")
+	}
+}
+
 // fakeMeta implements blob.MetaStore for GC tests.
 type fakeMeta struct {
 	entries map[model.BlobID]model.BlobEntry

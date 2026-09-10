@@ -1,18 +1,91 @@
 //! Shared IPC vocabulary between `copysync-agent` (the headless sync daemon) and
 //! the GUI client. The wire format is deliberately trivial: one JSON value per
-//! line over a per-user local socket (a named pipe on Windows, an abstract-named
-//! socket elsewhere). The GUI sends [`Request`] lines; the agent sends
-//! [`Outbound`] lines (replies + pushed events on the same stream).
+//! line over a per-user local socket (a named pipe on Windows, a filesystem
+//! socket in a user-private directory elsewhere). The GUI sends [`Request`]
+//! lines; the agent sends [`Outbound`] lines (replies + pushed events on the
+//! same stream).
 
+use interprocess::local_socket::Name;
 use serde::{Deserialize, Serialize};
 
 /// Per-user socket label so multiple logged-in users don't collide. Maps to
-/// `\\.\pipe\<label>` on Windows and an abstract-namespace socket on Linux.
+/// `\\.\pipe\<label>` on Windows. On Unix it is only the file NAME inside the
+/// private socket directory (see [`socket_path`]) — the username is a
+/// collision-avoidance label, never an access control.
 pub fn socket_label() -> String {
     let who = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "default".into());
     format!("copysync-{who}.sock")
+}
+
+/// Unix: the socket lives on the filesystem so directory permissions gate it.
+/// Abstract-namespace sockets have NO permissions — any local user could call
+/// `GetHistory`/`SendText`/`Pair` on the agent. `$XDG_RUNTIME_DIR` is created
+/// mode 0700 by logind; the temp-dir fallback is made 0700 by
+/// [`prepare_socket_dir`], which also refuses a directory owned by someone else.
+#[cfg(unix)]
+pub fn socket_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| {
+            let uid = unsafe { libc::geteuid() };
+            std::env::temp_dir().join(format!("copysync-{uid}"))
+        });
+    base.join("copysync")
+}
+
+#[cfg(unix)]
+pub fn socket_path() -> std::path::PathBuf {
+    socket_dir().join("agent.sock")
+}
+
+/// Create the private socket directory (0700) and verify it is ours. Called by
+/// the agent before binding; a pre-existing directory owned by another uid is
+/// rejected rather than used (a squatted `/tmp` path would let that user read
+/// our socket).
+#[cfg(unix)]
+pub fn prepare_socket_dir() -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = socket_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let meta = std::fs::metadata(&dir)?;
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != me {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is owned by uid {}, not us ({me})", dir.display(), meta.uid()),
+        ));
+    }
+    Ok(())
+}
+
+/// The platform socket name both sides bind/connect to.
+pub fn socket_name() -> std::io::Result<Name<'static>> {
+    #[cfg(windows)]
+    {
+        use interprocess::local_socket::ToNsName as _;
+        socket_label().to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+    }
+    #[cfg(not(windows))]
+    {
+        use interprocess::local_socket::ToFsName as _;
+        socket_path().to_fs_name::<interprocess::local_socket::GenericFilePath>()
+    }
+}
+
+/// Human-readable socket location for logs.
+pub fn socket_display() -> String {
+    #[cfg(windows)]
+    {
+        socket_label()
+    }
+    #[cfg(not(windows))]
+    {
+        socket_path().display().to_string()
+    }
 }
 
 /// Live connection/sync state, mirroring the old Tauri `status` event.

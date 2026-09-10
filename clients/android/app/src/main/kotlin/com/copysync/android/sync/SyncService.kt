@@ -201,7 +201,13 @@ class SyncService : Service() {
         }
     }
 
-    /** Derive the E2E key from the stored passphrase + serverId once (Argon2 is slow). */
+    /**
+     * Derive the E2E key from the stored passphrase + serverId once (Argon2 is slow).
+     * Synchronized: two coroutines entering concurrently (reconnect flush + a fresh
+     * capture) must both wait for the derivation — otherwise the second sees
+     * `keyChecked == true` with `key == null` and sends PLAINTEXT with E2E "on".
+     */
+    @Synchronized
     private fun ensureKey() {
         if (keyChecked) return
         keyChecked = true
@@ -265,6 +271,18 @@ class SyncService : Service() {
             cm.requestNetwork(req, cb)
             DebugLog.v("svc") { "NetworkCallback registered (TRANSPORT_WIFI + INTERNET)" }
         }.onFailure { DebugLog.e("svc", "registerNetworkCallback failed", it) }
+    }
+
+    /**
+     * Whether a VPN currently carries the default route. A socket bound to the raw
+     * Wi-Fi [Network] bypasses the tunnel (that is what per-network socketFactory
+     * means), so a server reachable only through the VPN would become unreachable
+     * exactly while Wi-Fi is up. In that case dial unbound (system default route).
+     */
+    private fun vpnActive(): Boolean {
+        val cm = connectivityMgr ?: return false
+        val caps = runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull() ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
     /** Tear the current WS down so the connect loop redials immediately on the
@@ -580,7 +598,7 @@ class SyncService : Service() {
                     // Snapshot the interface-bound network for this attempt + the
                     // generation we build against, so the inner loops can detect a
                     // mid-session network flip and rebuild promptly.
-                    val net = boundNetwork
+                    val net = if (vpnActive()) null else boundNetwork
                     val genAtBuild = netGeneration.get()
                     // Reuse one pinned client across reconnects; rebuild only when the
                     // pin (re-pair) OR the bound network changes. The socketFactory is
@@ -598,7 +616,7 @@ class SyncService : Service() {
                         httpPullClient = pinnedClient(pin, java.time.Duration.ofSeconds(120), socketFactory = sf)
                         httpClientPin = pin
                         httpClientNetwork = net
-                        DebugLog.v("ws") { "pinned client (re)built (net=${if (net != null) "wifi-bound" else "unbound"})" }
+                        DebugLog.v("ws") { "pinned client (re)built (net=${if (net != null) "wifi-bound" else if (boundNetwork != null) "unbound:vpn" else "unbound"})" }
                     }
                     val client = httpClient!!
                     val w = WsClient(client)

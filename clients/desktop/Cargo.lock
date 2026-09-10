@@ -1018,6 +1018,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 1.0.69",
  "time",
  "tokio",
@@ -1070,6 +1071,8 @@ dependencies = [
 name = "copysync-ipc"
 version = "0.1.0"
 dependencies = [
+ "interprocess",
+ "libc",
  "serde",
  "serde_json",
 ]

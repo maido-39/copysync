@@ -531,7 +531,10 @@ fn start_sync(app: &AppHandle, cfg: Config) {
 
             let emit_sup = emit.clone();
             let status_inner = status.clone();
-            let cfg_run = cfg.clone();
+            // Re-read the config for every launch: a token rotation during the
+            // previous run lives on disk only; relaunching from the start-time
+            // snapshot would hello with the retired token forever.
+            let cfg_run = Config::load(&cfg_path).unwrap_or_else(|_| cfg.clone());
             // tokio::spawn (not tauri::async_runtime::spawn): the supervisor needs the
             // tokio JoinError (is_cancelled/is_panic) to tell an intentional abort from
             // a panic; tauri's handle wraps it in tauri::Error and hides that. Tauri 2's

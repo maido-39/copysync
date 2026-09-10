@@ -289,30 +289,43 @@ func housekeeping(ctx context.Context, st *store.Store, blobStore *blob.FsBlobSt
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := time.Now()
-			if err := st.PurgeExpiredSessions(now); err != nil {
-				log.Warn("purge sessions failed", "err", err)
-			}
-			if err := st.PurgePairing(now); err != nil {
-				log.Warn("purge pairing failed", "err", err)
-			}
-			settings, _ := st.GetSettings()
-			if n, err := st.PurgeExpiredQueueItems(now, time.Duration(settings.QueueItemTTLSeconds)*time.Second); err != nil {
-				log.Warn("purge queue failed", "err", err)
-			} else if n > 0 {
-				log.Info("purged expired queue items", "count", n)
-			}
-			deleted, err := blob.RunGC(blobStore, st, blob.GCConfig{
-				Now:      now,
-				BlobTTL:  time.Duration(settings.BlobTTLSeconds) * time.Second,
-				StoreCap: settings.BlobStoreCapBytes,
-			})
-			if err != nil {
-				log.Warn("blob gc failed", "err", err)
-			} else if deleted > 0 {
-				log.Info("blob gc removed blobs", "count", deleted)
-			}
+			housekeepOnce(st, blobStore, log)
 		}
+	}
+}
+
+// housekeepOnce runs a single maintenance pass. It recovers from panics: this
+// runs on its own goroutine, so an unrecovered panic (e.g. from one malformed
+// persisted record) would take the whole server down — and, because the record
+// survives the restart, take it down again every tick.
+func housekeepOnce(st *store.Store, blobStore *blob.FsBlobStore, log *slog.Logger) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("housekeeping panicked", "panic", r)
+		}
+	}()
+	now := time.Now()
+	if err := st.PurgeExpiredSessions(now); err != nil {
+		log.Warn("purge sessions failed", "err", err)
+	}
+	if err := st.PurgePairing(now); err != nil {
+		log.Warn("purge pairing failed", "err", err)
+	}
+	settings, _ := st.GetSettings()
+	if n, err := st.PurgeExpiredQueueItems(now, time.Duration(settings.QueueItemTTLSeconds)*time.Second); err != nil {
+		log.Warn("purge queue failed", "err", err)
+	} else if n > 0 {
+		log.Info("purged expired queue items", "count", n)
+	}
+	deleted, err := blob.RunGC(blobStore, st, blob.GCConfig{
+		Now:      now,
+		BlobTTL:  time.Duration(settings.BlobTTLSeconds) * time.Second,
+		StoreCap: settings.BlobStoreCapBytes,
+	})
+	if err != nil {
+		log.Warn("blob gc failed", "err", err)
+	} else if deleted > 0 {
+		log.Info("blob gc removed blobs", "count", deleted)
 	}
 }
 

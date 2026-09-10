@@ -883,9 +883,19 @@ pub async fn run(
                                     // reconnect uses it and the server retires the old one.
                                     if let Ok(tr) = serde_json::from_value::<protocol::TokenRotate>(d) {
                                         if !tr.token.is_empty() {
+                                            // Read-modify-write the file: `cfg` is this run's
+                                            // start-time snapshot and the host may have changed
+                                            // other fields since (settings toggles, passphrase).
+                                            // Saving the snapshot whole would silently revert them.
+                                            match Config::update(&cfg_path, &cfg, |c| c.token = tr.token.clone()) {
+                                                Ok(_) => emit.error("토큰 회전 — 새 인증 토큰 저장됨".to_string()),
+                                                Err(e) => {
+                                                    dlog!("ws", "token_rotate: config save FAILED: {e:#}");
+                                                    emit.error(format!("토큰 회전 저장 실패: {e}"));
+                                                }
+                                            }
+                                            // This run reconnects with the new token regardless.
                                             cfg.token = tr.token;
-                                            let _ = cfg.save(&cfg_path);
-                                            emit.error("토큰 회전 — 새 인증 토큰 저장됨".to_string());
                                         }
                                     }
                                 } else {

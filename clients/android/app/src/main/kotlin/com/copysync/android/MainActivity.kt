@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -48,15 +49,43 @@ class MainActivity : ComponentActivity() {
         handleDeepLink(intent)
     }
 
+    /** True for debug builds only (`android:debuggable`), never for a release APK. */
+    private val isDebuggable: Boolean
+        get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
     /**
-     * Intent-driven pairing and a test-copy trigger, useful for scripted/headless
-     * runs (and a basis for QR/deep-link pairing later):
+     * Intent-driven pairing and a test-copy trigger for scripted/headless runs
+     * (emulator tests):
      *   am start -n .../.MainActivity -e cs_server URL -e cs_otp CODE -e cs_name NAME [-e cs_pin B64]
      *   am start -n .../.MainActivity -e cs_copy "text to copy"
+     *
+     * DEBUG BUILDS ONLY. This activity is exported (it is the launcher), so any
+     * installed app could otherwise fire these extras and silently re-pair the
+     * device to an attacker's server (with TOFU when no pin is given) — every
+     * later copy would then leave for that server with nothing shown in the UI.
      */
     private fun handleDeepLink(intent: Intent?) {
         intent ?: return
-        Log.i(TAG, "deepLink: hasCopy=${intent.hasExtra("cs_copy")} hasPair=${intent.hasExtra("cs_server")}")
+        val wantsPair = intent.hasExtra("cs_server")
+        val wantsCopy = intent.hasExtra("cs_copy")
+        Log.i(TAG, "deepLink: hasCopy=$wantsCopy hasPair=$wantsPair")
+        if ((wantsPair || wantsCopy) && !isDebuggable) {
+            Log.w(TAG, "ignoring cs_server/cs_copy extras: not a debug build")
+        } else {
+            handleTestExtras(intent)
+        }
+        // Notification tap on a received file → trigger the save-location picker.
+        intent.getStringExtra("cs_dl_blob")?.let { blobId ->
+            PendingDownload.req.value = DownloadReq(
+                blobId = blobId,
+                name = intent.getStringExtra("cs_dl_name") ?: "file",
+                mime = intent.getStringExtra("cs_dl_mime") ?: "*/*",
+                encrypted = intent.getBooleanExtra("cs_dl_enc", false),
+            )
+        }
+    }
+
+    private fun handleTestExtras(intent: Intent) {
         val server = intent.getStringExtra("cs_server")
         val otp = intent.getStringExtra("cs_otp")
         val name = intent.getStringExtra("cs_name")
@@ -76,15 +105,6 @@ class MainActivity : ComponentActivity() {
             getSystemService(ClipboardManager::class.java)
                 .setPrimaryClip(ClipData.newPlainText("CopySync", text))
             Log.i(TAG, "test copied (${text.length} chars)")
-        }
-        // Notification tap on a received file → trigger the save-location picker.
-        intent.getStringExtra("cs_dl_blob")?.let { blobId ->
-            PendingDownload.req.value = DownloadReq(
-                blobId = blobId,
-                name = intent.getStringExtra("cs_dl_name") ?: "file",
-                mime = intent.getStringExtra("cs_dl_mime") ?: "*/*",
-                encrypted = intent.getBooleanExtra("cs_dl_enc", false),
-            )
         }
     }
 

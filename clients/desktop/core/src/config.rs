@@ -115,11 +115,99 @@ impl Config {
         Ok(serde_json::from_slice(&data)?)
     }
 
+    /// Atomic save: write a sibling temp file, fsync, then rename over the target.
+    /// A plain truncate-and-write could leave a half-written config if the process
+    /// died mid-write (e.g. during a token rotation), which loses the whole
+    /// pairing rather than just the field being changed.
     pub fn save(&self, path: impl AsRef<Path>) -> anyhow::Result<()> {
-        if let Some(dir) = path.as_ref().parent() {
+        use std::io::Write as _;
+        let path = path.as_ref();
+        if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            f.write_all(&serde_json::to_vec_pretty(self)?)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// Read-modify-write helper: reload the on-disk config, apply `f`, save. Use
+    /// this for any field change made while an engine is running, so a stale
+    /// in-memory snapshot never overwrites edits made elsewhere in the meantime.
+    /// Falls back to `fallback` (typically the caller's snapshot) if the file is
+    /// unreadable.
+    pub fn update(
+        path: impl AsRef<Path>,
+        fallback: &Config,
+        f: impl FnOnce(&mut Config),
+    ) -> anyhow::Result<Config> {
+        let mut cfg = Config::load(&path).unwrap_or_else(|_| fallback.clone());
+        f(&mut cfg);
+        cfg.save(&path)?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Config {
+        Config {
+            server_url: "https://s".into(),
+            device_id: "d".into(),
+            device_name: "n".into(),
+            token: "t0".into(),
+            pin: "p".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        sample().save(&path).unwrap();
+        assert!(path.exists());
+        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(Config::load(&path).unwrap().token, "t0");
+    }
+
+    /// The token-rotation scenario: the engine's start-time snapshot must not
+    /// clobber a setting the host changed on disk in the meantime.
+    #[test]
+    fn update_preserves_concurrent_disk_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let snapshot = sample();
+        snapshot.save(&path).unwrap();
+        // Host toggles a setting after the engine took its snapshot.
+        let mut host = Config::load(&path).unwrap();
+        host.auto_clear_secs = 30;
+        host.save(&path).unwrap();
+        // Engine rotates the token via its (stale) snapshot.
+        let out = Config::update(&path, &snapshot, |c| c.token = "t1".into()).unwrap();
+        assert_eq!(out.token, "t1");
+        assert_eq!(out.auto_clear_secs, 30, "host edit must survive the rotation");
+        let disk = Config::load(&path).unwrap();
+        assert_eq!((disk.token.as_str(), disk.auto_clear_secs), ("t1", 30));
+    }
+
+    #[test]
+    fn update_falls_back_to_snapshot_when_file_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let out = Config::update(&path, &sample(), |c| c.token = "t1".into()).unwrap();
+        assert_eq!(out.token, "t1");
+        assert_eq!(Config::load(&path).unwrap().device_id, "d");
     }
 }
