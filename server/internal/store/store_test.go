@@ -32,21 +32,46 @@ func TestQueueEnqueueDrainTrim(t *testing.T) {
 	if n, _ := st.QueueLen(id); n != 3 {
 		t.Fatalf("len = %d, want 3 (trimmed)", n)
 	}
-	items, err := st.DrainQueue(id)
+	items, err := st.PeekQueue(id, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"c3", "c4", "c5"} // oldest two trimmed, FIFO order kept
 	if len(items) != len(want) {
-		t.Fatalf("drained %d, want %d", len(items), len(want))
+		t.Fatalf("peeked %d, want %d", len(items), len(want))
 	}
 	for i, it := range items {
-		if it.Event.ID != want[i] {
-			t.Fatalf("item %d = %s, want %s", i, it.Event.ID, want[i])
+		if it.Item.Event.ID != want[i] {
+			t.Fatalf("item %d = %s, want %s", i, it.Item.Event.ID, want[i])
 		}
 	}
+	// Peek does not remove; ack does. Paging with `after` and `limit` works.
+	if n, _ := st.QueueLen(id); n != 3 {
+		t.Fatalf("after peek len = %d, want 3 (peek must not remove)", n)
+	}
+	page, _ := st.PeekQueue(id, items[0].Key, 1)
+	if len(page) != 1 || page[0].Item.Event.ID != "c4" {
+		t.Fatalf("paged peek = %+v, want just c4", page)
+	}
+	if err := st.AckQueueItems(id, []uint64{items[0].Key, items[1].Key}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := st.QueueLen(id); n != 1 {
+		t.Fatalf("after ack len = %d, want 1", n)
+	}
+	// A new item after a partial ack keeps a monotonic key (bucket not recreated).
+	if _, err := st.Enqueue(id, model.QueueItem{Event: model.ClipEvent{ID: "c6"}, EnqueuedAt: time.Now()}, 3); err != nil {
+		t.Fatal(err)
+	}
+	rest, _ := st.PeekQueue(id, items[2].Key, 0)
+	if len(rest) != 1 || rest[0].Item.Event.ID != "c6" || rest[0].Key <= items[2].Key {
+		t.Fatalf("tail after key %d = %+v, want c6 with a larger key", items[2].Key, rest)
+	}
+	if err := st.AckQueueItems(id, []uint64{items[2].Key, rest[0].Key}); err != nil {
+		t.Fatal(err)
+	}
 	if n, _ := st.QueueLen(id); n != 0 {
-		t.Fatalf("after drain len = %d, want 0", n)
+		t.Fatalf("after full ack len = %d, want 0", n)
 	}
 }
 

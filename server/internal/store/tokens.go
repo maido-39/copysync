@@ -42,9 +42,10 @@ func (s *Store) DeviceIDByTokenHash(hash string) (model.DeviceID, bool, error) {
 
 // RotateToken issues a new token hash for a device while keeping the previous one
 // valid (still in the index) until the device authenticates with the new one.
-// No-op if a rotation is already pending (PrevHash set) or the hash is unchanged.
-func (s *Store) RotateToken(id model.DeviceID, newHash string, now time.Time) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+// It reports false (a no-op) if a rotation is already pending (PrevHash set) or
+// the hash is unchanged — callers must not assume the new token is now valid.
+func (s *Store) RotateToken(id model.DeviceID, newHash string, now time.Time) (applied bool, err error) {
+	err = s.db.Update(func(tx *bolt.Tx) error {
 		var rec model.TokenRecord
 		found, err := getJSON(tx.Bucket(bucketTokens), []byte(id), &rec)
 		if err != nil || !found {
@@ -59,8 +60,10 @@ func (s *Store) RotateToken(id model.DeviceID, newHash string, now time.Time) er
 		if err := putJSON(tx.Bucket(bucketTokens), []byte(id), rec); err != nil {
 			return err
 		}
+		applied = true
 		return tx.Bucket(bucketTokenIndex).Put([]byte(newHash), []byte(id))
 	})
+	return applied, err
 }
 
 // ReissuePendingToken replaces a pending-but-unconfirmed rotation with a fresh

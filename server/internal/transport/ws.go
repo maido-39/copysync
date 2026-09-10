@@ -199,17 +199,20 @@ func writePump(ctx context.Context, d Deps, c *websocket.Conn, client *hub.Clien
 			d.dbg("disconnect", "device", device, "side", "server", "reason", client.CloseReason(), "evicted", client.Evicted(), "close_code", code, "pump", "write")
 			_ = c.Close(code, truncateReason(client.CloseReason()))
 			return
-		case b := <-client.Send:
+		case f := <-client.Send:
 			wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 			start := d.Now()
-			err := c.Write(wctx, websocket.MessageText, b)
+			err := c.Write(wctx, websocket.MessageText, f.B)
 			cancel()
 			if err != nil {
 				d.dbg("disconnect", "device", device, "side", "local", "reason", "write error", "close_code", websocket.CloseStatus(err), "err", err, "pump", "write")
 				return
 			}
+			if f.Sent != nil {
+				f.Sent() // e.g. acknowledge a delivered offline-queue item
+			}
 			if took := d.Now().Sub(start); took >= slowWriteThreshold {
-				d.dbg("slow-write", "device", device, "took_ms", took.Milliseconds(), "deadline_ms", writeTimeout.Milliseconds(), "bytes", len(b))
+				d.dbg("slow-write", "device", device, "took_ms", took.Milliseconds(), "deadline_ms", writeTimeout.Milliseconds(), "bytes", len(f.B))
 			}
 		}
 	}
@@ -253,7 +256,7 @@ func readPump(ctx context.Context, c *websocket.Conn, client *hub.Client, d Deps
 				ev.TS = d.Now().Format(time.RFC3339)
 			}
 			res := d.Hub.Route(ev)
-			ack := protocol.Ack{ID: ev.ID, Status: res.Status, QueuedFor: res.QueuedFor}
+			ack := protocol.Ack{ID: ev.ID, Status: res.Status, QueuedFor: res.QueuedFor, Message: res.Message}
 			if b, err := protocol.Encode(protocol.TypeAck, ack); err == nil {
 				client.Enqueue(b)
 			}

@@ -81,4 +81,9 @@ class WsClient(private val client: OkHttpClient) {
         ws = null
         connected.value = false
     }
+
+    companion object {
+        /** Encoded size of the frame [sendClip] would emit, for the server's `maxMsg` check. */
+        fun clipFrameBytes(c: ClipEvent): Int = encodeEnvelope(MsgType.CLIP, c).toByteArray().size
+    }
 }

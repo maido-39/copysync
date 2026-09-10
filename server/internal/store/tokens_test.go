@@ -32,7 +32,7 @@ func TestTokenRotationLifecycle(t *testing.T) {
 	}
 
 	// Rotate: both old and new resolve during the grace window.
-	if err := st.RotateToken(id, newHash, now.Add(time.Minute)); err != nil {
+	if _, err := st.RotateToken(id, newHash, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	rec, _, _ := st.GetToken(id)
@@ -47,7 +47,7 @@ func TestTokenRotationLifecycle(t *testing.T) {
 	}
 
 	// A second rotate is a no-op while one is pending.
-	if err := st.RotateToken(id, "NEWER", now.Add(2*time.Minute)); err != nil {
+	if _, err := st.RotateToken(id, "NEWER", now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if rec2, _, _ := st.GetToken(id); rec2.TokenHash != newHash || rec2.PrevHash != oldHash {
@@ -69,7 +69,7 @@ func TestTokenRotationLifecycle(t *testing.T) {
 	}
 
 	// After retire, a fresh rotation is possible again.
-	if err := st.RotateToken(id, "NEWER2", now.Add(3*time.Minute)); err != nil {
+	if _, err := st.RotateToken(id, "NEWER2", now.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if rec4, _, _ := st.GetToken(id); rec4.TokenHash != "NEWER2" || rec4.PrevHash != newHash {

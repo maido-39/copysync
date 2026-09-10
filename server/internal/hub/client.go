@@ -11,9 +11,17 @@ import (
 // pumps; the hub only produces frames into Send and may signal eviction via
 // Close. Send has multiple producers (the hub goroutine and the connection's
 // own read pump) and a single consumer (the write pump), so it is never closed.
+// Frame is one outbound message. Sent, if set, runs on the write pump right after
+// the bytes were written to the socket — the offline queue uses it to acknowledge
+// (delete) the persisted item only once it has really left the server.
+type Frame struct {
+	B    []byte
+	Sent func()
+}
+
 type Client struct {
 	Device model.Device
-	Send   chan []byte
+	Send   chan Frame
 
 	closeOnce   sync.Once
 	done        chan struct{}
@@ -29,7 +37,7 @@ type Client struct {
 func NewClient(d model.Device, sendBuffer int) *Client {
 	return &Client{
 		Device: d,
-		Send:   make(chan []byte, sendBuffer),
+		Send:   make(chan Frame, sendBuffer),
 		done:   make(chan struct{}),
 	}
 }
@@ -58,9 +66,12 @@ func (c *Client) Close(reason string) {
 
 // Enqueue tries to queue a frame for sending, returning false if the buffer is
 // full (the caller then treats the client as too slow).
-func (c *Client) Enqueue(b []byte) bool {
+func (c *Client) Enqueue(b []byte) bool { return c.EnqueueFrame(Frame{B: b}) }
+
+// EnqueueFrame is Enqueue for a frame carrying a post-write hook.
+func (c *Client) EnqueueFrame(f Frame) bool {
 	select {
-	case c.Send <- b:
+	case c.Send <- f:
 		return true
 	default:
 		return false

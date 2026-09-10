@@ -226,8 +226,18 @@ func TestOfflineQueueDrain(t *testing.T) {
 	if got.InlineText != "queued message" {
 		t.Fatalf("C drained text %q", got.InlineText)
 	}
-	if n, _ := st.QueueLen(idC); n != 0 {
-		t.Fatalf("queue len after drain = %d, want 0", n)
+	// The item is acknowledged (deleted) by the write pump right AFTER the frame
+	// hits the socket, so it races with our read above — poll briefly.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		n, _ := st.QueueLen(idC)
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queue len after delivery = %d, want 0", n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

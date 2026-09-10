@@ -100,6 +100,8 @@ data class Ack(
     val id: String,
     val status: String = "",
     val queuedFor: List<String> = emptyList(),
+    /** Rejection reason ("e2e_required", "bad_blob_id") when status == "rejected". */
+    val message: String = "",
 )
 
 @Serializable

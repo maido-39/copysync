@@ -234,6 +234,22 @@ impl OfflineStash {
     }
 }
 
+/// Outcome of a text-clip send on the control channel.
+enum SendOutcome {
+    /// On the wire; the event is returned so the caller can await its ack.
+    Sent(ClipEvent),
+    /// Refused locally (oversize, E2E/encode failure) — surfaced, nothing sent.
+    Skipped,
+    /// `ws::send` failed: the control channel is down, reconnect.
+    Down,
+}
+
+/// How long an unacknowledged text clip is worth re-sending after a reconnect.
+/// Older than this, peers have most likely moved on; re-applying stale text over
+/// whatever they copied since would be worse than the lost clip.
+const ACK_RESEND_MAX_AGE: Duration = Duration::from_secs(60);
+const PENDING_ACKS_MAX: usize = 32;
+
 /// Result of an OFF-LOOP blob network op, sent back to the connection's `select!`
 /// loop over an internal channel. Moving `put_blob`/`get_blob` off the loop (into
 /// `tokio::spawn`ed workers) is what keeps `ws::recv` polled while a transfer is in
@@ -824,6 +840,10 @@ pub async fn run(
     // the head of the next connection's command stream.
     let mut offline = OfflineStash::default();
     let mut replay: VecDeque<Cmd> = VecDeque::new();
+    // Text clips sent but not yet acknowledged by the server. `ws::send` succeeding
+    // only means the bytes reached the kernel buffer: on a half-open socket (up to
+    // ~90s before the watchdog notices) they were recorded as "sent" and lost.
+    let mut pending_acks: VecDeque<(Instant, ClipEvent)> = VecDeque::new();
     // Stale on-demand ciphertext files from a previous (crashed) run.
     let _ = std::fs::remove_dir_all(state.data_dir.join("on-demand"));
 
@@ -852,6 +872,31 @@ pub async fn run(
             Ok((mut sock, hello)) => {
                 attempt = 0;
                 replay.extend(offline.drain());
+                // The server rejects every plaintext clip while E2E is enforced, and
+                // that rejection used to be invisible: each copy showed as "sent".
+                if hello.e2e && key.is_none() {
+                    dlog!("ws", "server enforces E2E but this device has no passphrase");
+                    emit.error("서버가 E2E 암호화를 요구하지만 이 기기에 패스프레이즈가 없습니다 — 복사한 내용이 동기화되지 않습니다. 설정에서 E2E 패스프레이즈를 입력하세요.".to_string());
+                }
+                let mut e2e_reject_shown = false;
+                // Re-send recent unacknowledged text clips from the previous connection.
+                if !pending_acks.is_empty() {
+                    let now = Instant::now();
+                    let before = pending_acks.len();
+                    pending_acks.retain(|(t, _)| now.duration_since(*t) < ACK_RESEND_MAX_AGE);
+                    let stale = before - pending_acks.len();
+                    if stale > 0 {
+                        dlog!("send", "dropping {stale} unacked text clip(s) older than {}s", ACK_RESEND_MAX_AGE.as_secs());
+                        emit.error(format!("서버 확인을 받지 못한 클립 {stale}개를 폐기했습니다 (연결 끊김 중 오래됨)"));
+                    }
+                    for i in 0..pending_acks.len() {
+                        let ev = pending_acks[i].1.clone();
+                        dlog!("send", "re-sending unacked text clip id={} seq={}", ev.id, ev.seq);
+                        if ws::send(&mut sock, protocol::T_CLIP, &ev).await.is_err() {
+                            break; // the inner loop's recv will notice the dead socket
+                        }
+                    }
+                }
                 let threshold = hello.on_demand_threshold;
                 // The server's per-frame WS read limit (idx 17). A text/HTML clip
                 // whose JSON frame exceeds this is rejected by the server's read
@@ -984,13 +1029,21 @@ pub async fn run(
                                         continue;
                                     }
                                 }
-                                if !send_text_clip(&mut sock, &mut seq, &text, html.as_deref(), &key, current_targets(&state.targets), max_msg, &*emit, &hist, &mut recent_text).await { break 'inner "텍스트 전송 실패 — 제어 채널 끊김".to_string(); }
+                                match send_text_clip(&mut sock, &mut seq, &text, html.as_deref(), &key, current_targets(&state.targets), max_msg, &*emit, &hist, &mut recent_text).await {
+                                    SendOutcome::Down => break 'inner "텍스트 전송 실패 — 제어 채널 끊김".to_string(),
+                                    SendOutcome::Sent(ev) => track_ack(&mut pending_acks, ev),
+                                    SendOutcome::Skipped => {}
+                                }
                             }
                             Some(Cmd::SendText(t)) => {
                                 // idx 9: remember only on a successful send (inside
                                 // send_text_clip), so a failed manual send no longer
                                 // poisons the dedup ring against a later re-copy.
-                                if !send_text_clip(&mut sock, &mut seq, &t, None, &key, current_targets(&state.targets), max_msg, &*emit, &hist, &mut recent_text).await { break 'inner "텍스트 전송 실패 — 제어 채널 끊김".to_string(); }
+                                match send_text_clip(&mut sock, &mut seq, &t, None, &key, current_targets(&state.targets), max_msg, &*emit, &hist, &mut recent_text).await {
+                                    SendOutcome::Down => break 'inner "텍스트 전송 실패 — 제어 채널 끊김".to_string(),
+                                    SendOutcome::Sent(ev) => track_ack(&mut pending_acks, ev),
+                                    SendOutcome::Skipped => {}
+                                }
                             }
                             Some(Cmd::LocalImage(img)) => {
                                 let sha = sha_hex(&img.rgba);
@@ -1031,6 +1084,26 @@ pub async fn run(
                                 if t == ws::KEEPALIVE {
                                     // ping/pong — liveness only.
                                     dlog!("ws", "recv: pong/keepalive");
+                                } else if t == protocol::T_ACK {
+                                    // Acks were dropped on the floor before: a `rejected`
+                                    // (E2E enforced, bad blob id) looked exactly like success.
+                                    if let Ok(ack) = serde_json::from_value::<protocol::Ack>(d) {
+                                        pending_acks.retain(|(_, ev)| ev.id != ack.id);
+                                        if ack.status == "rejected" {
+                                            dlog!("recv", "ack REJECTED id={} reason={}", ack.id, ack.message);
+                                            match ack.message.as_str() {
+                                                "e2e_required" => {
+                                                    if !e2e_reject_shown {
+                                                        e2e_reject_shown = true;
+                                                        emit.error("서버가 클립을 거부했습니다: E2E 암호화가 필요합니다 — 설정에서 E2E 패스프레이즈를 입력하세요".to_string());
+                                                    }
+                                                }
+                                                other => emit.error(format!("서버가 클립을 거부했습니다 ({other})")),
+                                            }
+                                        } else {
+                                            dlog!("recv", "ack id={} status={}", ack.id, ack.status);
+                                        }
+                                    }
                                 } else if t == protocol::T_TOKEN_ROTATE {
                                     dlog!("ws", "recv: token_rotate");
                                     // Stage-3: persist the re-issued bearer token; the next
@@ -1222,7 +1295,7 @@ async fn send_text_clip(
     emit: &dyn Emitter,
     hist: &Arc<Mutex<History>>,
     recent_text: &mut Dedup,
-) -> bool {
+) -> SendOutcome {
     *seq += 1;
     let ev = match ClipEvent::new_text(
         *seq,
@@ -1235,7 +1308,7 @@ async fn send_text_clip(
         Err(e) => {
             dlog!("send", "text clip build FAILED (E2E seal?) — not sent: {e}");
             emit.error(format!("텍스트 클립 생성 실패(E2E 암호화?) — 전송 안 함: {e}"));
-            return true;
+            return SendOutcome::Skipped;
         }
     };
     // idx 17: refuse a frame larger than the server's advertised read limit. With
@@ -1249,7 +1322,7 @@ async fn send_text_clip(
         Err(e) => {
             dlog!("send", "text seq={}: frame encode FAILED — not sent: {e}", *seq);
             emit.error(format!("텍스트 클립 인코딩 실패 — 전송 안 함: {e}"));
-            return true;
+            return SendOutcome::Skipped;
         }
     };
     if max_msg > 0 && encoded.len() as i64 > max_msg {
@@ -1263,7 +1336,7 @@ async fn send_text_clip(
             (max_msg / 1024).max(1),
             (encoded.len() as i64 / 1024).max(1)
         ));
-        return true; // not a control-channel failure; just skip this clip
+        return SendOutcome::Skipped; // not a control-channel failure; just skip this clip
     }
     dlog!(
         "send",
@@ -1272,16 +1345,24 @@ async fn send_text_clip(
     );
     if ws::send(sock, protocol::T_CLIP, &ev).await.is_err() {
         dlog!("send", "text seq={}: ws::send FAILED — control channel down", *seq);
-        return false;
+        return SendOutcome::Down;
     }
     // idx 9: remember the hash ONLY after the clip actually went on the wire. The
-    // early `return true` failure branches above (E2E/build, encode, max_msg
-    // refusal) must NOT poison the echo ring, so an immediate re-copy of the same
-    // text that previously failed to send is not silently suppressed.
+    // early `Skipped` branches above (E2E/build, encode, max_msg refusal) must NOT
+    // poison the echo ring, so an immediate re-copy of the same text that
+    // previously failed to send is not silently suppressed.
     remember(recent_text, sha_hex(text.as_bytes()));
     add_history(hist, &ev.ts, "text", "me", "out", text, "text/plain", text.len() as i64, "", "");
     emit.clip(serde_json::json!({"direction":"out","kind":"text","text":text}));
-    true
+    SendOutcome::Sent(ev)
+}
+
+/// Remember a sent text clip until the server acks it (bounded).
+fn track_ack(pending: &mut VecDeque<(Instant, ClipEvent)>, ev: ClipEvent) {
+    pending.push_back((Instant::now(), ev));
+    while pending.len() > PENDING_ACKS_MAX {
+        pending.pop_front();
+    }
 }
 
 /// Cache an outbound clipboard image locally so the history can render its

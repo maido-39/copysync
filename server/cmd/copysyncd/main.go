@@ -184,8 +184,27 @@ func run(cfg config.Config, log *slog.Logger) error {
 			// orphaning it — otherwise the device would present a token the store
 			// never recorded and be locked out.
 		}
-		if err := st.RotateToken(id, newHash, time.Now()); err != nil {
+		applied, err := st.RotateToken(id, newHash, time.Now())
+		if err != nil {
 			log.Warn("commit token rotation failed", "device", id, "err", err)
+			return
+		}
+		if applied {
+			return
+		}
+		// Two connections of the same device (a reconnect burst) both decided to
+		// rotate from PrevHash=="" and both delivered a token; the first commit
+		// won and this one no-op'd — but the client persists the LAST token it
+		// received, i.e. this one, and would be locked out. Swap the pending hash
+		// for ours; the grace (previous) token stays valid throughout.
+		rec, found, err := st.GetToken(id)
+		if err != nil || !found || rec.PrevHash == "" {
+			return
+		}
+		if ok, err := st.ReissuePendingToken(id, rec.PrevHash, newHash, time.Now()); err != nil {
+			log.Warn("commit token rotation (concurrent) failed", "device", id, "err", err)
+		} else if ok {
+			log.Info("token rotation: concurrent commit resolved by re-issue", "device", id)
 		}
 	}
 

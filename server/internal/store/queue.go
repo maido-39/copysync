@@ -46,30 +46,56 @@ func (s *Store) Enqueue(id model.DeviceID, item model.QueueItem, maxDepth int) (
 	return trimmed, err
 }
 
-// DrainQueue returns all queued items for a device in FIFO order and removes the
-// device's queue. Returns nil if the device had no queue.
-func (s *Store) DrainQueue(id model.DeviceID) ([]model.QueueItem, error) {
-	var items []model.QueueItem
-	err := s.db.Update(func(tx *bolt.Tx) error {
+// PeekQueue returns up to limit queued items for a device in FIFO order whose
+// key is greater than `after` (0 = from the start), WITHOUT removing them. The
+// caller acknowledges each one with AckQueueItems once it has actually been
+// written to the device. (The previous drain-then-send deleted the bucket
+// first, so a write failure lost every item that was in flight, and a clip
+// routed between the drain and the registry insert sat unread until the next
+// reconnect; keeping the bucket also keeps NextSequence monotonic.)
+func (s *Store) PeekQueue(id model.DeviceID, after uint64, limit int) ([]model.QueuedItem, error) {
+	var items []model.QueuedItem
+	err := s.db.View(func(tx *bolt.Tx) error {
+		qb := tx.Bucket(bucketQueues).Bucket([]byte(id))
+		if qb == nil {
+			return nil
+		}
+		c := qb.Cursor()
+		k, v := c.Seek(itob(after + 1))
+		for ; k != nil && (limit <= 0 || len(items) < limit); k, v = c.Next() {
+			var it model.QueueItem
+			if err := json.Unmarshal(v, &it); err != nil {
+				continue // skip unparseable entries (purged by TTL eventually)
+			}
+			items = append(items, model.QueuedItem{Key: binary.BigEndian.Uint64(k), Item: it})
+		}
+		return nil
+	})
+	return items, err
+}
+
+// AckQueueItems deletes delivered items by key, dropping the device's bucket
+// once it is empty.
+func (s *Store) AckQueueItems(id model.DeviceID, keys []uint64) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
 		root := tx.Bucket(bucketQueues)
 		qb := root.Bucket([]byte(id))
 		if qb == nil {
 			return nil
 		}
-		err := qb.ForEach(func(_, v []byte) error {
-			var it model.QueueItem
-			if err := json.Unmarshal(v, &it); err != nil {
+		for _, k := range keys {
+			if err := qb.Delete(itob(k)); err != nil {
 				return err
 			}
-			items = append(items, it)
-			return nil
-		})
-		if err != nil {
-			return err
 		}
-		return root.DeleteBucket([]byte(id))
+		if k, _ := qb.Cursor().First(); k == nil {
+			return root.DeleteBucket([]byte(id))
+		}
+		return nil
 	})
-	return items, err
 }
 
 // AllQueuedBlobIDs returns the set of blob ids referenced by any queued item,

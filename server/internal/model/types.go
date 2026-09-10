@@ -138,6 +138,14 @@ type QueueItem struct {
 	EnqueuedAt time.Time `json:"enqueuedAt"`
 }
 
+// QueuedItem is a QueueItem together with its store key, so a delivered item
+// can be acknowledged (deleted) individually once it has actually been written
+// to the device's socket.
+type QueuedItem struct {
+	Key  uint64
+	Item QueueItem
+}
+
 // BlobEntry is on-disk blob metadata; the bytes themselves live on the filesystem.
 //
 // Origin/Allowed persist the blob's fetch ACL (origin holder ∪ the referencing

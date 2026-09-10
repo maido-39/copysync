@@ -25,7 +25,8 @@ type Store interface {
 	PutDevice(model.Device) error
 	UpdateLastSeen(model.DeviceID, time.Time) error
 	Enqueue(model.DeviceID, model.QueueItem, int) (int, error)
-	DrainQueue(model.DeviceID) ([]model.QueueItem, error)
+	PeekQueue(id model.DeviceID, after uint64, limit int) ([]model.QueuedItem, error)
+	AckQueueItems(id model.DeviceID, keys []uint64) error
 	GetSettings() (config.RuntimeSettings, error)
 	RecordActivity(time.Time, int64) error
 	// SetBlobACL persists a blob's fetch ACL (origin ∪ targets) onto its record so
@@ -42,31 +43,45 @@ type Clock func() time.Time
 type RouteResult struct {
 	Status    string
 	QueuedFor []model.DeviceID
+	// Message is a machine-readable reason for a rejection ("e2e_required",
+	// "bad_blob_id"), relayed in the ack so clients can tell the user WHY a copy
+	// silently went nowhere.
+	Message string
 }
+
+// Rejection reasons carried in RouteResult.Message / Ack.Message.
+const (
+	RejectE2ERequired = "e2e_required"
+	RejectBadBlobID   = "bad_blob_id"
+)
 
 type registerReq struct {
 	client *Client
 	// settings is the caller's cached runtime-settings snapshot, passed in so the
 	// hub critical section builds HelloOK without a store hit.
 	settings config.RuntimeSettings
-	// drained holds the device's offline queue, already read from the store and
-	// pre-encoded by the transport goroutine (outside the critical section). The
-	// hub enqueues these into the client's send buffer AHEAD of inserting it into
-	// the registry, so queued clips always precede any live clip. requeue receives
-	// the QueueItems whose frames could not be enqueued (send buffer full) so the
-	// transport goroutine can re-persist them off the hot path.
-	drained []queuedFrame
-	requeue chan []model.QueueItem
-	reply   chan struct{}
+	// drained holds the first batch of the device's offline queue, already peeked
+	// from the store and pre-encoded by the transport goroutine (outside the
+	// critical section). The hub enqueues these into the client's send buffer
+	// AHEAD of inserting it into the registry, so queued clips precede any live
+	// clip. enqueued reports how many of them fit (the batch is sized to always
+	// fit a fresh client, so this is defensive); the rest stay in the store.
+	drained  []queuedFrame
+	enqueued *int
+	reply    chan struct{}
 }
 
-// queuedFrame pairs a pre-encoded queued clip with its original QueueItem, so an
-// undelivered tail can be re-persisted (preserving EnqueuedAt/TTL) without
-// re-encoding.
+// queuedFrame is a pre-encoded offline-queue item. Its Frame.Sent hook
+// acknowledges (deletes) the persisted item once the write pump has written it.
 type queuedFrame struct {
-	item    model.QueueItem
-	encoded []byte
+	key   uint64
+	frame Frame
 }
+
+// registerBatch is how many queued clips are handed to the hub for the initial
+// (ordered, pre-registration) push. It must fit the transport's send buffer (64)
+// alongside HelloOK; the remainder is fed after registration by feedQueue.
+const registerBatch = 48
 
 type routeReq struct {
 	ev    model.ClipEvent
@@ -249,37 +264,75 @@ func (h *Hub) Register(c *Client) {
 	id := c.Device.ID
 	settings := h.Settings()
 
-	// Drain + pre-encode the offline queue outside the critical section.
-	var drained []queuedFrame
-	if items, err := h.store.DrainQueue(id); err == nil && len(items) > 0 {
-		drained = make([]queuedFrame, 0, len(items))
-		for _, it := range items {
-			b, err := protocol.Encode(protocol.TypeClip, it.Event)
-			if err != nil {
-				continue
-			}
-			drained = append(drained, queuedFrame{item: it, encoded: b})
-		}
-	} else if err != nil {
-		h.log.Warn("drain queue on register failed", "device", id, "err", err)
-	}
+	// Peek (NOT drain) + pre-encode the first batch outside the critical section.
+	// Items stay persisted until the write pump has actually written their frame
+	// (Frame.Sent → AckQueueItems). The old drain-first design deleted the bucket
+	// before anything was sent, so a write failure on a flaky link lost every
+	// item that was in flight.
+	drained := h.peekQueue(id, 0, registerBatch)
 
+	var enqueued int
 	reply := make(chan struct{})
-	requeue := make(chan []model.QueueItem, 1)
-	h.register <- registerReq{client: c, settings: settings, drained: drained, requeue: requeue, reply: reply}
+	h.register <- registerReq{client: c, settings: settings, drained: drained, enqueued: &enqueued, reply: reply}
 	<-reply
-	undelivered := <-requeue
 
-	// Re-persist any tail that didn't fit the send buffer (preserving each item's
-	// EnqueuedAt/TTL). DrainQueue already emptied the bucket, so this slice is the
-	// only copy; the next reconnect re-drains it. Done off the Run goroutine.
-	if len(undelivered) > 0 {
-		depth := settings.QueueDepthPerDevice
-		for _, rem := range undelivered {
-			if _, err := h.store.Enqueue(id, rem, depth); err != nil {
-				h.log.Warn("re-enqueue undelivered tail failed", "device", id, "err", err)
+	// Everything not pushed by the hub — the tail beyond the first batch, and any
+	// clip routed to this device between the peek above and the registry insert
+	// (we still looked offline, so it was persisted; it used to sit there until
+	// the NEXT reconnect) — is fed after registration, blocking on the send
+	// buffer off the hub goroutine.
+	var after uint64
+	if enqueued > 0 {
+		after = drained[enqueued-1].key
+	}
+	go h.feedQueue(c, after)
+}
+
+// peekQueue reads up to limit queued items after key `after`, each wrapped as a
+// Frame whose Sent hook acknowledges it once written. Unencodable items are
+// acknowledged (dropped) on the spot rather than re-read forever.
+func (h *Hub) peekQueue(id model.DeviceID, after uint64, limit int) []queuedFrame {
+	items, err := h.store.PeekQueue(id, after, limit)
+	if err != nil {
+		h.log.Warn("peek queue failed", "device", id, "err", err)
+		return nil
+	}
+	out := make([]queuedFrame, 0, len(items))
+	for _, it := range items {
+		b, err := protocol.Encode(protocol.TypeClip, it.Item.Event)
+		if err != nil {
+			_ = h.store.AckQueueItems(id, []uint64{it.Key})
+			continue
+		}
+		key := it.Key
+		out = append(out, queuedFrame{key: key, frame: Frame{B: b, Sent: func() {
+			if err := h.store.AckQueueItems(id, []uint64{key}); err != nil {
+				h.log.Warn("ack queue item failed", "device", id, "key", key, "err", err)
+			}
+		}}})
+	}
+	return out
+}
+
+// feedQueue pushes the rest of a device's offline queue after registration,
+// page by page, blocking on the send buffer. It stops when the store has no
+// more items past `after` or the client is closed. Bounded so a queue that
+// keeps refilling faster than it drains cannot pin this goroutine forever.
+func (h *Hub) feedQueue(c *Client, after uint64) {
+	id := c.Device.ID
+	for page := 0; page < 64; page++ {
+		frames := h.peekQueue(id, after, registerBatch)
+		if len(frames) == 0 {
+			return
+		}
+		for _, qf := range frames {
+			select {
+			case c.Send <- qf.frame:
+			case <-c.Done():
+				return
 			}
 		}
+		after = frames[len(frames)-1].key
 	}
 }
 
@@ -467,24 +520,23 @@ func (h *Hub) handleRegister(r registerReq) {
 		c.Enqueue(b)
 	}
 
-	// Deliver the pre-drained offline queue (oldest first). The frames were encoded
-	// off the hot path by the transport goroutine; any that don't fit the send
-	// buffer are handed back so the caller re-persists them (preserving their
-	// EnqueuedAt/TTL) without blocking the hub on a store write.
-	var undelivered []model.QueueItem
-	for i, qf := range r.drained {
-		if !c.Enqueue(qf.encoded) {
-			undelivered = make([]model.QueueItem, 0, len(r.drained)-i)
-			for _, rem := range r.drained[i:] {
-				undelivered = append(undelivered, rem.item)
-			}
+	// Deliver the first batch of the offline queue (oldest first), pre-encoded off
+	// the hot path by the transport goroutine. The batch is sized to fit a fresh
+	// send buffer; anything that does not (defensive) simply stays persisted and
+	// is fed by the caller after registration.
+	n := 0
+	for _, qf := range r.drained {
+		if !c.EnqueueFrame(qf.frame) {
 			break
 		}
+		n++
+	}
+	if r.enqueued != nil {
+		*r.enqueued = n
 	}
 
 	h.broadcastPresence(c.Device, true, id)
 	close(r.reply)
-	r.requeue <- undelivered
 }
 
 func (h *Hub) handleUnregister(c *Client) {
@@ -530,7 +582,7 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 	// the blob root (the TLS key → every device must re-pair).
 	if ev.BlobID != "" && !blob.ValidID(string(ev.BlobID)) {
 		h.log.Warn("rejected clip with malformed blob id", "device", ev.OriginDevice)
-		return RouteResult{Status: protocol.AckRejected}
+		return RouteResult{Status: protocol.AckRejected, Message: RejectBadBlobID}
 	}
 	// Read settings from the atomic snapshot, not the store: this runs on the hub
 	// Run goroutine, so a per-route disk read would serialize every client behind
@@ -547,7 +599,7 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 		// or recorded as an on-demand holder (which would let peers pull the
 		// plaintext bytes). Reject before any of that happens.
 		h.log.Warn("rejected plaintext clip while E2E enforced", "device", ev.OriginDevice)
-		return RouteResult{Status: protocol.AckRejected}
+		return RouteResult{Status: protocol.AckRejected, Message: RejectE2ERequired}
 	}
 	h.publishMonitor(ev, settings.E2EEnabled)
 	_ = h.store.RecordActivity(h.now(), ev.Size)

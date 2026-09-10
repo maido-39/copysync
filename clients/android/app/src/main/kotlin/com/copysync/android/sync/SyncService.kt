@@ -44,6 +44,7 @@ import com.copysync.android.net.decodePayload
 import com.copysync.android.net.pinnedClient
 import com.copysync.android.net.sha256Hex
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,7 +66,13 @@ import kotlinx.serialization.json.JsonPrimitive
  * dataSync 6h cap and the BOOT_COMPLETED restriction.
  */
 class SyncService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // The handler is the last line of defense: an exception escaping a `launch`
+    // otherwise reaches Android's default handler and kills the whole process
+    // (and with it the outbound retry queue).
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO +
+            CoroutineExceptionHandler { _, t -> DebugLog.e("svc", "uncaught exception in service coroutine", t) },
+    )
     private val settings by lazy { Settings(this) }
     private val secrets by lazy { Secrets(this) }
     private val dao by lazy { HistoryDb.get(this).clipDao() }
@@ -108,6 +115,10 @@ class SyncService : Service() {
     private var kid: String = ""
     @Volatile private var keyChecked = false
     @Volatile private var clearJob: Job? = null
+    /** Server's per-frame WS read limit (hello_ok.maxMsg); 0 = unknown. A frame
+     *  over it is not rejected with an error — the server closes the socket
+     *  (1009), the clip is lost, and OkHttp's send() had already returned true. */
+    @Volatile private var maxMsg: Long = 0
     private val PREVIEW_CAP_BYTES = 25L * 1024 * 1024 // images up to this are fetched to show a history thumbnail
     // Atomic: outbound ClipEvents are built from concurrently-launched coroutines
     // on Dispatchers.IO, so the increment must be a single atomic op (not a plain
@@ -155,7 +166,8 @@ class SyncService : Service() {
                 DebugLog.i("flushing $remaining queued outbound clip(s)")
                 while (remaining-- > 0 && SyncState.connected.value) {
                     val c = pendingOutbound.pollFirst() ?: break
-                    sendCaptured(c, fromQueue = true)
+                    runCatching { sendCaptured(c, fromQueue = true) }
+                        .onFailure { DebugLog.e("svc", "queued send failed — dropping", it) }
                 }
             } finally {
                 flushing = false
@@ -411,7 +423,12 @@ class SyncService : Service() {
                 return
             }
         }
-        scope.launch { sendCaptured(c, fromQueue = false) }
+        scope.launch {
+            // A throwing send (source file pruned, disk full on dao.insert, OOM
+            // sealing a huge file) must not take the service down with it.
+            runCatching { sendCaptured(c, fromQueue = false) }
+                .onFailure { DebugLog.e("svc", "send failed — clip dropped", it) }
+        }
     }
 
     /**
@@ -449,14 +466,21 @@ class SyncService : Service() {
                         key?.let { k -> Base64.encodeToString(E2eCrypto.seal(k, h.toByteArray()), Base64.NO_WRAP) } ?: h
                     }
                     val mimes = if (htmlField != null) listOf("text/html", "text/plain") else listOf("text/plain")
-                    val sent = ws?.sendClip(
-                        ClipEvent(
-                            id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = mimes,
-                            inlineText = inline, html = htmlField,
-                            size = c.text.toByteArray().size.toLong(), sha256 = wireSha, enc = encMeta,
-                            targets = currentTargets(),
-                        ),
+                    val ev = ClipEvent(
+                        id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = mimes,
+                        inlineText = inline, html = htmlField,
+                        size = c.text.toByteArray().size.toLong(), sha256 = wireSha, enc = encMeta,
+                        targets = currentTargets(),
                     )
+                    // Refuse a frame over the server's read limit (mirrors the desktop):
+                    // sending it would only tear the connection down and lose the clip.
+                    val frameBytes = WsClient.clipFrameBytes(ev)
+                    if (maxMsg > 0 && frameBytes > maxMsg) {
+                        SyncState.lastEvent.value = "⚠ 텍스트가 서버 한도(${maxMsg / 1024}KB) 초과 — 동기화 안 함"
+                        DebugLog.w("text clip ${frameBytes}B exceeds server maxMsg ${maxMsg}B — not sent")
+                        return
+                    }
+                    val sent = ws?.sendClip(ev)
                     if (sent != true) {
                         // Not connected (ws null) or the frame couldn't be enqueued
                         // on the socket: queue for retry after (re)connect instead of
@@ -471,7 +495,17 @@ class SyncService : Service() {
                 is Captured.Binary -> {
                     ensureKey()
                     DebugLog.v("capture") { "binary captured: ${c.name} kind=${if (c.mime.startsWith("image/")) "image" else "file"} mime=${c.mime} size=${c.size} sha=${c.sha.take(12)}" }
-                    if (blob == null || ws == null) {
+                    if (!c.file.exists()) {
+                        // Pruned from the cache while it sat in the retry queue: retrying
+                        // can never succeed (and readBytes() would throw).
+                        DebugLog.w("source file for '${c.name}' is gone (cache pruned?) — dropping")
+                        return
+                    }
+                    // Snapshot both channels: a reconnect can null/replace them mid-send,
+                    // and `blob?.put` on a null would otherwise read as SUCCESS.
+                    val b = blob
+                    val w = ws
+                    if (b == null || w == null) {
                         // No live blob channel / socket (down or connecting): queue the
                         // clip for retry after (re)connect instead of dropping it. This
                         // is the most common "my file didn't sync" cause.
@@ -518,19 +552,28 @@ class SyncService : Service() {
                             val blobId = "sha256:$ctSha"
                             stashThumb(blobId)
                             val em = EncMeta("aes-256-gcm", kid)
+                            // The clip frame's send result was ignored before: a socket that
+                            // dropped right after the blob upload lost the clip, deleted the
+                            // source, and still recorded "sent" in history.
                             if (threshold > 0 && c.size > threshold) {
                                 runCatching { File(ClipCache.srcDir(this), ctSha).writeBytes(ct); ClipCache.pruneSrc(this) }
-                                ws?.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))) {
+                                    enqueueOutbound(c, "on-demand advertise not sent")
+                                    return
+                                }
                             } else {
                                 DebugLog.v("blob") { "put attempt (e2e ciphertext, ${ct.size} bytes, $blobId)" }
-                                val r = runCatching { blob?.put(ct) }
+                                val r = runCatching { b.put(ct) }
                                 if (r.isFailure) {
                                     DebugLog.w("e2e blob.put failed for '${c.name}' (${c.size} bytes, $blobId) — queuing for retry: ${r.exceptionOrNull()?.message}")
                                     enqueueOutbound(c, "e2e blob.put failed")
                                     return
                                 }
                                 DebugLog.v("blob") { "put result OK (e2e $blobId)" }
-                                ws?.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))) {
+                                    enqueueOutbound(c, "clip frame not sent after e2e upload")
+                                    return
+                                }
                             }
                             c.file.delete()
                             dao.insert(fileEntity(UUID.randomUUID().toString(), "out", dev, ctSha, kind, blobId, c.name, c.size, c.mime, enc = true))
@@ -540,19 +583,25 @@ class SyncService : Service() {
                             val blobId = "sha256:" + c.sha
                             stashThumb(blobId)
                             if (threshold > 0 && c.size > threshold) {
-                                ws?.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = c.sha, targets = currentTargets()))
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = c.sha, targets = currentTargets()))) {
+                                    enqueueOutbound(c, "on-demand advertise not sent")
+                                    return
+                                }
                                 dao.insert(fileEntity(UUID.randomUUID().toString(), "out", dev, c.sha, kind, blobId, c.name, c.size, c.mime))
                                 SyncState.lastEvent.value = "↑ ${c.name} (on-demand ${c.size / 1024}KB)"
                             } else {
                                 DebugLog.v("blob") { "putFile attempt (${c.name}, ${c.size} bytes, $blobId)" }
-                                val r = runCatching { blob?.putFile(c.file, c.mime, blobId) }
+                                val r = runCatching { b.putFile(c.file, c.mime, blobId) }
                                 if (r.isFailure) {
                                     DebugLog.w("blob.putFile failed for '${c.name}' (${c.size} bytes, $blobId) — queuing for retry: ${r.exceptionOrNull()?.message}")
                                     enqueueOutbound(c, "blob.putFile failed")
                                     return
                                 }
                                 DebugLog.v("blob") { "putFile result OK ($blobId)" }
-                                ws?.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = c.sha, targets = currentTargets()))
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = c.sha, targets = currentTargets()))) {
+                                    enqueueOutbound(c, "clip frame not sent after upload")
+                                    return
+                                }
                                 dao.insert(fileEntity(UUID.randomUUID().toString(), "out", dev, c.sha, kind, blobId, c.name, c.size, c.mime))
                                 c.file.delete()
                                 SyncState.lastEvent.value = "↑ ${c.name} (${c.size / 1024}KB)"
@@ -705,6 +754,16 @@ class SyncService : Service() {
                     .onFailure { DebugLog.w("HELLO_OK 디코딩 실패: ${it.message}") }.getOrNull()
                 threshold = ok?.onDemandThreshold ?: 0
                 settings.onDemandThreshold = threshold
+                maxMsg = ok?.maxMsg ?: 0
+                if (ok?.e2e == true) {
+                    // The server rejects every plaintext clip while E2E is enforced;
+                    // without a local passphrase every copy would "send" into nothing.
+                    ensureKey()
+                    if (key == null) {
+                        SyncState.lastEvent.value = "⚠ 서버가 E2E 필수 — 설정에서 E2E 패스프레이즈를 입력하세요"
+                        DebugLog.w("server enforces E2E but no passphrase is set: outbound clips will be rejected")
+                    }
+                }
                 SyncState.roster.value = ok?.roster ?: emptyList()
                 SyncState.pools.value = ok?.pools?.ifEmpty { listOf("default") } ?: listOf("default")
                 SyncState.currentPool.value = ok?.pool?.ifEmpty { "default" } ?: "default"
@@ -716,7 +775,16 @@ class SyncService : Service() {
             }
             MsgType.ACK -> {
                 val a = runCatching { env.decodePayload<Ack>() }.getOrNull()
-                DebugLog.i("ack ${a?.id}: status=${a?.status} queuedFor=${a?.queuedFor}")
+                DebugLog.i("ack ${a?.id}: status=${a?.status} queuedFor=${a?.queuedFor} message=${a?.message}")
+                if (a?.status == "rejected") {
+                    val why = when (a.message) {
+                        "e2e_required" -> "E2E 암호화 필요 — 설정에서 패스프레이즈를 입력하세요"
+                        "bad_blob_id" -> "잘못된 blob id"
+                        else -> a.message.ifEmpty { "사유 없음" }
+                    }
+                    SyncState.lastEvent.value = "⚠ 서버가 클립 거부: $why"
+                    DebugLog.w("clip ${a.id} rejected by server: ${a.message}")
+                }
             }
             MsgType.ROSTER -> {
                 val r = runCatching { env.decodePayload<Roster>() }.getOrNull()
