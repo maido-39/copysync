@@ -345,13 +345,42 @@ func cmdRun(args []string) error {
 			if env.T != protocol.TypeClip {
 				continue
 			}
+			if env.T == protocol.TypeTokenRotate {
+				// Same as `watch`: persist the re-issued token or the server keeps
+				// re-rotating on every start (no lockout, but the rotation never
+				// completes).
+				var tr protocol.TokenRotate
+				if env.Decode(&tr) == nil && tr.Token != "" {
+					cfg.Token = tr.Token
+					cl.cfg.Token = tr.Token
+					if err := saveConfig(*cfgPath, cfg); err != nil {
+						fmt.Fprintf(os.Stderr, "! token rotated but save failed: %v\n", err)
+					}
+				}
+				continue
+			}
+			if env.T != protocol.TypeClip {
+				continue
+			}
 			var ev model.ClipEvent
 			if env.Decode(&ev) != nil {
 				continue
 			}
 			if ev.InlineText != "" {
-				cl.echo.markWritten(ev.Sha256)
-				_ = cb.Write(ev.InlineText)
+				// Write the PLAINTEXT. With E2E on, InlineText is base64 ciphertext
+				// and Sha256 is the ciphertext hash — writing that verbatim put
+				// garbage on the clipboard, and the watcher (which hashes what it
+				// reads) did not recognise it as our own write, so it re-sent it:
+				// two `run` instances ping-ponged, re-encrypting each round.
+				text, ok := ev.InlineText, true
+				if ev.Enc != nil {
+					text, ok = cl.decryptText(ev)
+				}
+				if ok {
+					sum := sha256.Sum256([]byte(text))
+					cl.echo.markWritten(hex.EncodeToString(sum[:]))
+					_ = cb.Write(text)
+				}
 			}
 			fmt.Println(cl.handleIncoming(ev, *saveDir))
 		}

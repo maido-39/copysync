@@ -173,7 +173,19 @@ class ClipboardCaptureEngine(
         val clip = if (!html.isNullOrEmpty()) ClipData.newHtmlText("CopySync", text, html)
         else ClipData.newPlainText("CopySync", text)
         if (sensitive) markSensitive(clip)
-        if (!overlay.writeWithFocus(clip)) runCatching { clipboard.setPrimaryClip(clip) }
+        writeClip(clip)
+    }
+
+    /**
+     * WRITING the clipboard needs no focus on any Android version (AOSP
+     * ClipboardService: `OP_WRITE_CLIPBOARD → "Writing is allowed without
+     * focus."`); only reads are gated. Routing writes through the focus overlay
+     * stole window focus from the foreground app on every received clip (games
+     * paused, IMEs closed, video controls popped). The overlay stays read-only.
+     */
+    private fun writeClip(clip: ClipData) {
+        runCatching { clipboard.setPrimaryClip(clip) }
+            .onFailure { DebugLog.w("setPrimaryClip failed: ${it.message}") }
     }
 
     /** Write an inbound image to the clipboard via a FileProvider URI. */
@@ -188,7 +200,7 @@ class ClipboardCaptureEngine(
         lastActivitySha = sha
         val clip = imageClip(bytes, name) ?: return
         if (sensitive) markSensitive(clip)
-        if (!overlay.writeWithFocus(clip)) runCatching { clipboard.setPrimaryClip(clip) }
+        writeClip(clip)
     }
 
     /** Flag a clip so keyboards/UI obfuscate its preview (password-like content). */

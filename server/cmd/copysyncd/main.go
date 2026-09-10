@@ -257,6 +257,10 @@ func run(cfg config.Config, log *slog.Logger) error {
 		Handler:           api.Handler(),
 		TLSConfig:         httpapi.TLSConfig(tlsRes.Certificate),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Keep-alive connections that go quiet otherwise hold a goroutine + fd
+		// forever. (No Read/WriteTimeout: a 100 MiB blob PUT on Wi-Fi and the
+		// SSE monitor stream are legitimately long.)
+		IdleTimeout: 2 * time.Minute,
 	}
 
 	startupBanner(log, cfg, serverID, tlsRes.SPKIPin)

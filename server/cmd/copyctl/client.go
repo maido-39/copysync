@@ -366,6 +366,13 @@ func (e *echoGuard) markWritten(sha string) {
 func (e *echoGuard) seen(sha string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Expire stale entries here (the map otherwise grew by one per received
+	// clip for the life of a `run`).
+	for k, at := range e.seenAt {
+		if time.Since(at) >= 10*time.Second {
+			delete(e.seenAt, k)
+		}
+	}
 	t, ok := e.seenAt[sha]
 	return ok && time.Since(t) < 10*time.Second
 }

@@ -480,6 +480,27 @@ impl ClipState {
 ///
 /// Other OSes: polling (`arboard` exposes no change event). Same read body.
 pub fn clipboard_loop(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
+    // A panic anywhere in the watcher (a host emitter, an unexpected Win32
+    // result) used to end this thread silently: the engine kept running, the
+    // reaper kept sleeping, and local copies just stopped syncing until the
+    // daemon was restarted. Catch it, log it, and rebuild the driver.
+    let mut crashes: u32 = 0;
+    loop {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clipboard_loop_inner(tx.clone(), emit.clone())
+        }));
+        if r.is_ok() || tx.is_closed() {
+            return; // clean exit (engine stopped)
+        }
+        crashes += 1;
+        let wait = Duration::from_secs((1u64 << crashes.min(5)).min(30));
+        debug_log("clipboard", &format!("watcher PANICKED (#{crashes}); restarting in {}s", wait.as_secs()));
+        emit.error("클립보드 감시가 내부 오류로 중단되어 다시 시작합니다".to_string());
+        std::thread::sleep(wait);
+    }
+}
+
+fn clipboard_loop_inner(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
     #[cfg(windows)]
     {
         match clipboard_win::Monitor::new() {
@@ -907,6 +928,10 @@ pub async fn run(
                 // clip; send_text_clip refuses oversized text instead of sending a
                 // frame guaranteed to be dropped. 0 = unknown/unset => no cap.
                 let max_msg = hello.max_msg;
+                // Per-blob cap (0 = unknown). A file over it was advertised on demand,
+                // the recipient pulled, the server asked us, our PUT got 413 — and the
+                // recipient timed out 60s later. Refuse up front instead.
+                let blob_cap = hello.blob_cap;
                 dlog!(
                     "ws",
                     "connect: OK · pool={} pools={:?} on_demand_threshold={} roster={} device(s)",
@@ -1060,10 +1085,10 @@ pub async fn run(
                                 // whose upload failed isn't silently swallowed.
                                 // Upload runs OFF the loop; the T_CLIP frame is emitted
                                 // from the blob_rx arm when the upload completes.
-                                spawn_image_clip(&mut seq, &img, &key, current_targets(&state.targets), &*emit, &http, &cfg, &state.data_dir, &blob_tx, sha);
+                                spawn_image_clip(&mut seq, &img, &key, current_targets(&state.targets), &*emit, &http, &cfg, &state.data_dir, &blob_tx, sha, blob_cap);
                             }
                             Some(Cmd::SendFile(p)) => {
-                                if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
+                                if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir, blob_cap).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
                             }
                             Some(Cmd::LocalFiles(files)) => {
                                 for p in files {
@@ -1072,7 +1097,7 @@ pub async fn run(
                                         dlog!("send", "LocalFiles entry SKIPPED (echo) path={p}");
                                         continue;
                                     }
-                                    if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
+                                    if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir, blob_cap).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
                                 }
                             }
                             Some(Cmd::SetPool(name)) => {
@@ -1442,8 +1467,14 @@ fn spawn_image_clip(
     data_dir: &Path,
     blob_tx: &UnboundedSender<BlobResult>,
     echo_sha: String, // idx 9: remembered for echo-dedup only on a successful upload
+    blob_cap: i64,
 ) {
     let png = match clipboard::encode_png(img) {
+        Ok(p) if blob_cap > 0 && p.len() as i64 > blob_cap => {
+            dlog!("send", "image PNG {}B exceeds server blob cap {blob_cap}B — not sent", p.len());
+            emit.error(format!("이미지가 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, p.len() >> 20));
+            return;
+        }
         Ok(p) => p,
         Err(e) => {
             dlog!("send", "image PNG encode FAILED — not sent: {e}");
@@ -1536,6 +1567,7 @@ async fn send_file_clip(
     cfg: &Config,
     blob_tx: &UnboundedSender<BlobResult>,
     data_dir: &Path,
+    blob_cap: i64,
 ) -> bool {
     let p = Path::new(path);
     let meta = match std::fs::metadata(p) {
@@ -1550,6 +1582,11 @@ async fn send_file_clip(
     let name = file_name(path);
     let mime = mime_of(path);
     let kind = if mime.starts_with("image/") { "image" } else { "file" };
+    if blob_cap > 0 && size > blob_cap {
+        dlog!("send", "file {name} ({size}B) exceeds server blob cap ({blob_cap}B) — not sent");
+        emit.notify("CopySync", &format!("'{name}'이(가) 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, size >> 20));
+        return true;
+    }
     let on_demand_mode = threshold > 0 && size > threshold;
     dlog!(
         "send",
@@ -1666,6 +1703,24 @@ fn park_sealed(data_dir: &Path, sha: &str, ct: &[u8]) -> Option<PathBuf> {
     let path = dir.join(sha);
     std::fs::write(&path, ct).ok()?;
     Some(path)
+}
+
+/// `dir/name`, or `dir/name (1).ext`, `(2)`… if that already exists.
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    for i in 1..10_000 {
+        let cand = dir.join(format!("{stem} ({i}){ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
 }
 
 /// Insert an on-demand hold, keeping the map bounded to a small insertion-ordered
@@ -1917,7 +1972,14 @@ fn apply_blob(
             .filter(|s| !s.is_empty() && *s != "." && *s != "..")
             .map(|s| s.to_string())
             .unwrap_or_else(blob_fallback);
-        let path = downloads.join(&name);
+        // Never clobber an existing file of the same name in the user's Downloads
+        // (a peer sending "report.pdf" silently overwrote the local one).
+        let path = unique_path(downloads, &name);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or(name);
         let _ = std::fs::write(&path, &plain);
         let is_image = ev.mime.first().map(|m| m.starts_with("image/")).unwrap_or(false);
         if is_image {

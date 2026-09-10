@@ -44,7 +44,7 @@ pub async fn connect(
         device_id: device_id.to_string(),
         device_name: device_name.to_string(),
         token: token.to_string(),
-        platform: "linux".to_string(),
+        platform: std::env::consts::OS.to_string(), // "windows" | "linux" | "macos"
         proto: PROTO,
     };
     send(&mut ws, protocol::T_HELLO, &hello).await?;

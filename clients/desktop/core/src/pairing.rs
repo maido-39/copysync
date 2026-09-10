@@ -52,7 +52,7 @@ pub async fn claim(
     let body = serde_json::json!({
         "otp": otp,
         "deviceName": device_name,
-        "platform": "linux",
+        "platform": std::env::consts::OS,
     });
     let resp = pinning::http_client(pin_bytes)
         .post(url)

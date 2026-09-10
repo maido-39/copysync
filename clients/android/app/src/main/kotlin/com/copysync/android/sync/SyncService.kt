@@ -877,7 +877,8 @@ class SyncService : Service() {
                                 sha = ev.sha256.ifEmpty { sha256Hex(text) }, enc = ev.enc != null,
                             ),
                         )
-                        if (Privacy.classify(text) != null) {
+                        val sensitive = Privacy.classify(text) != null
+                        if (sensitive) {
                             // Received password-like clip: purge from history after a short TTL.
                             scope.launch { delay(45_000L); runCatching { dao.deleteByClipId(ev.id) } }
                         }
@@ -891,9 +892,17 @@ class SyncService : Service() {
                             capture?.applyInbound(text, html, settings.sensitiveMark)
                             scheduleAutoClear(sha256Hex(text))
                         }
-                        Notifications.notifyClip(this, ev.originDeviceId, text)
-                        SyncState.lastEvent.value = "↓ ${text.take(40)}"
-                        DebugLog.i("received text (e2e=${ev.enc != null}, readable=$readable)")
+                        // A password-like clip was purged from history after 45s yet shown
+                        // in full in a heads-up popup and kept in the ongoing notification
+                        // (both visible on the lock screen). Mask it everywhere.
+                        if (sensitive) {
+                            Notifications.notifyClip(this, ev.originDeviceId, "🔒 민감한 내용 (미리보기 숨김)", secret = true)
+                            SyncState.lastEvent.value = "↓ 🔒 민감한 내용"
+                        } else {
+                            Notifications.notifyClip(this, ev.originDeviceId, text)
+                            SyncState.lastEvent.value = "↓ ${text.take(40)}"
+                        }
+                        DebugLog.i("received text (e2e=${ev.enc != null}, readable=$readable, sensitive=$sensitive)")
                     }
                     ev.blobId != null && imageMime != null && (!ev.onDemand || ev.size in 1L..PREVIEW_CAP_BYTES) -> {
                         // Any image (eager, or on-demand within the cap) is fetched + decrypted +

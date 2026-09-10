@@ -48,8 +48,19 @@ type FsBlobStore struct {
 // NewFsBlobStore prepares the blob directory (and its temp area).
 func NewFsBlobStore(dataDir string) (*FsBlobStore, error) {
 	root := filepath.Join(dataDir, "blobs")
-	if err := os.MkdirAll(filepath.Join(root, "tmp"), 0o700); err != nil {
+	tmpDir := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return nil, err
+	}
+	// An upload interrupted by a crash / hard shutdown leaves its temp file
+	// behind; nothing else ever removes it (DiskUsage skips tmp, so the cap
+	// never sees it either). Sweep at startup — no upload can be in flight yet.
+	if entries, err := os.ReadDir(tmpDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasPrefix(e.Name(), "blob-") {
+				_ = os.Remove(filepath.Join(tmpDir, e.Name()))
+			}
+		}
 	}
 	return &FsBlobStore{root: root}, nil
 }

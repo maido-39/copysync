@@ -42,6 +42,12 @@ func LoadOrCreate(dataDir, commonName string, hosts []string) (*Result, error) {
 	certPath := filepath.Join(dir, "cert.pem")
 	keyPath := filepath.Join(dir, "key.pem")
 
+	// Exactly one of the pair present means a half-deleted/half-restored data
+	// dir. Silently regenerating here would change the SPKI pin and force every
+	// device to re-pair; refuse and let the operator restore or remove both.
+	if fileExists(certPath) != fileExists(keyPath) {
+		return nil, fmt.Errorf("tls: only one of %s / %s exists — restore both or delete both (regenerating would invalidate every device pairing)", certPath, keyPath)
+	}
 	if fileExists(certPath) && fileExists(keyPath) {
 		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {

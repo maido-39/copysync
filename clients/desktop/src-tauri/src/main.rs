@@ -233,6 +233,16 @@ fn rebuild_tray(app: &AppHandle) {
         let s = state.status.lock().unwrap_or_else(|e| e.into_inner());
         (s.pool.clone(), s.pools.clone())
     };
+    // Status is emitted on every reconnect/backoff tick; only the pool submenu
+    // depends on it, so skip the native menu rebuild unless that changed.
+    static LAST: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_some_and(|(p, ps)| *p == pool && *ps == pools) {
+            return;
+        }
+        *last = Some((pool.clone(), pools.clone()));
+    }
     if let Some(menu) = build_tray_menu(app, &pool, &pools) {
         if let Some(tray) = state.tray.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tray.set_menu(Some(menu));

@@ -102,7 +102,7 @@ object Notifications {
     /** An incoming auto-applied clip (text or image): a SINGLE, self-replacing,
      *  heads-up popup with a preview that auto-dismisses (toast-like). Reusing one
      *  id means clips never pile up in the shade. */
-    fun notifyClip(ctx: Context, origin: String, preview: String, imageBytes: ByteArray? = null) {
+    fun notifyClip(ctx: Context, origin: String, preview: String, imageBytes: ByteArray? = null, secret: Boolean = false) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         val bmp = thumb(imageBytes)
         val b = Notification.Builder(ctx, POPUP_CHANNEL)
@@ -112,6 +112,9 @@ object Notifications {
             .setAutoCancel(true)
             .setTimeoutAfter(8000) // disappears on its own; does not linger
             .setContentIntent(openAppPi(ctx))
+            // Clip previews are user content: never on the lock screen; a
+            // password-like clip is hidden from the shade entirely when locked.
+            .setVisibility(if (secret) Notification.VISIBILITY_SECRET else Notification.VISIBILITY_PRIVATE)
         if (bmp != null) {
             b.setLargeIcon(bmp).setStyle(Notification.BigPictureStyle().bigPicture(bmp))
         } else {

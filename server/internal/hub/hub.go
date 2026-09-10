@@ -83,6 +83,9 @@ type queuedFrame struct {
 // alongside HelloOK; the remainder is fed after registration by feedQueue.
 const registerBatch = 48
 
+// maxPoolNameLen bounds a client-chosen pool name (set_pool).
+const maxPoolNameLen = 64
+
 type routeReq struct {
 	ev    model.ClipEvent
 	reply chan RouteResult
@@ -673,6 +676,11 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 			c.Close("send buffer full")
 			delete(h.clients, dev.ID)
 			h.pruneOnDemand(dev.ID)
+			// The transport's later Unregister sees a stale entry and skips the
+			// presence broadcast, so announce offline here — otherwise every
+			// roster showed this device online until its next reconnect.
+			_ = h.store.UpdateLastSeen(dev.ID, h.now())
+			h.broadcastPresence(c.Device, false, "")
 		}
 		h.enqueue(dev.ID, ev, settings.QueueDepthPerDevice)
 		queuedFor = append(queuedFor, dev.ID)
@@ -769,6 +777,13 @@ func (h *Hub) SetPool(id model.DeviceID, pool string) {
 }
 
 func (h *Hub) handleSetPool(id model.DeviceID, pool string) {
+	// Client-supplied and broadcast to every device + persisted: bound it. Ad-hoc
+	// pool names are a feature (availablePools merges them), so no whitelist —
+	// just length and printability.
+	if len(pool) > maxPoolNameLen || strings.ContainsFunc(pool, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		h.log.Warn("rejected set_pool", "device", id, "len", len(pool))
+		return
+	}
 	dev, found, err := h.store.GetDevice(id)
 	if err != nil || !found || poolName(dev.Pool) == pool {
 		return
@@ -860,8 +875,12 @@ func (h *Hub) publishMonitor(ev model.ClipEvent, e2eEnforced bool) {
 		} else {
 			me.Kind = "file"
 		}
-		me.Preview = ev.Name
-		if !me.E2E {
+		if me.E2E {
+			// Under E2E the file NAME is metadata the server should not display
+			// either (clients don't encrypt it); keep kind + size only.
+			me.Preview = "🔒 (E2E " + me.Kind + ")"
+		} else {
+			me.Preview = ev.Name
 			me.BlobId = string(ev.BlobID)
 		}
 	default:
