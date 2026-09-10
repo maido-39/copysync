@@ -391,6 +391,7 @@ pub fn clipboard_loop(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
                 // Process whatever is already on the clipboard at startup, then react
                 // to each change event.
                 poll_once(&tx, &emit, &mut st);
+                retry_uncommitted(&tx, &emit, &mut st);
                 loop {
                     match monitor.recv() {
                         Ok(true) => {
@@ -398,6 +399,7 @@ pub fn clipboard_loop(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
                                 return;
                             }
                             poll_once(&tx, &emit, &mut st);
+                            retry_uncommitted(&tx, &emit, &mut st);
                         }
                         Ok(false) => return, // shutdown requested (engine stopped)
                         Err(e) => {
@@ -407,6 +409,7 @@ pub fn clipboard_loop(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
                             }
                             std::thread::sleep(Duration::from_millis(300));
                             poll_once(&tx, &emit, &mut st);
+                            retry_uncommitted(&tx, &emit, &mut st);
                         }
                     }
                 }
@@ -419,6 +422,34 @@ pub fn clipboard_loop(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
     }
     #[cfg(not(windows))]
     clipboard_poll_loop(tx, emit);
+}
+
+/// Event-driver companion to [`poll_once`]. `poll_once` deliberately does NOT
+/// commit a generation whose formats could not be read (clipboard locked by
+/// `rdpclip` mid-relay, or by the owning app still writing) so it can be retried
+/// — but the event driver then blocks in `monitor.recv()` until the NEXT change,
+/// and that next change is a new copy: the locked one was simply lost. This is
+/// the "sometimes a copy doesn't cross the RDP boundary" bug. So re-poll the
+/// same generation with growing sleeps (~3.4s total — the span a slow RDP
+/// delayed-render needs). A newer generation arriving meanwhile is handled by
+/// `poll_once` itself (it reads the live sequence number every call).
+#[cfg(windows)]
+fn retry_uncommitted(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipState) {
+    const DELAYS_MS: [u64; 4] = [100, 300, 1000, 2000];
+    for (i, d) in DELAYS_MS.iter().enumerate() {
+        let cur = clipboard::seq_num();
+        if cur.is_none() || cur == st.last_seq || tx.is_closed() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(*d));
+        dlog!("clipboard", "gen: retry {}/{} after {d}ms (uncommitted generation)", i + 1, DELAYS_MS.len());
+        poll_once(tx, emit, st);
+    }
+    if clipboard::seq_num() != st.last_seq && !tx.is_closed() {
+        emit.cliplog(
+            "클립보드 읽기 실패 — 재시도 후에도 잠겨 있음 (RDP 리다이렉터/다른 앱이 점유 중일 수 있음)".to_string(),
+        );
+    }
 }
 
 /// Polling driver: run one read every 800ms until the engine drops the receiver.
@@ -577,39 +608,44 @@ fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipSt
                 if let Some(s) = seq {
                     *last_seq = Some(s);
                 }
-            } else if seq.is_some() {
-                dlog!(
-                    "clipboard",
-                    "gen: no format read succeeded (clipboard locked?) — NOT committing last_seq, will retry"
-                );
+            } else if let Some(s) = seq {
+                // Nothing readable. Three distinct cases:
+                //  (a) the clipboard is genuinely EMPTY (our auto-clear, an app's
+                //      EmptyClipboard) — commit, there is nothing to retry;
+                //  (b) it only carries formats we cannot sync (RDP / Outlook virtual
+                //      files via FileGroupDescriptorW) — tell the user once, commit;
+                //  (c) it is LOCKED (rdpclip mid-relay, owner still writing) — do
+                //      NOT commit: the event driver re-polls this generation
+                //      (retry_uncommitted), the polling driver retries next tick.
+                // (a)/(b) matter because without them the retry path would hammer
+                // a locked-looking-but-actually-empty clipboard 4 more times.
+                if clipboard::format_count() == Some(0) {
+                    dlog!("clipboard", "gen: clipboard empty — committing");
+                    *last_seq = Some(s);
+                } else if let Some(names) = clipboard::get_virtual_file_names() {
+                    emit.cliplog(format!(
+                        "RDP/가상 파일 복사 감지: {} — CF_HDROP가 아닌 스트리밍 파일(FileContents)이라 아직 동기화하지 못합니다.",
+                        names.join(", ")
+                    ));
+                    *last_seq = Some(s);
+                } else {
+                    dlog!(
+                        "clipboard",
+                        "gen: no format read succeeded (clipboard locked?) — NOT committing last_seq, will retry"
+                    );
+                }
             }
 
-            // A clipboard change we couldn't turn into a normal text/image/file
-            // event — surface what was actually there (this is where RDP file
-            // copies and odd formats land). Shows up in the 디버깅 event log.
-            if !handled && seq.is_some() {
+            // Diagnostics for a readable-but-unhandled generation (odd formats).
+            // `list_formats()` OPENS the clipboard, so this is gated to detailed
+            // debug mode and to generations we could actually read: on a locked
+            // clipboard the extra opens only amplified the contention with
+            // rdpclip / the owning app that caused the miss in the first place.
+            if !handled && read_ok && seq.is_some() && debug_enabled() {
                 let formats = clipboard::list_formats();
-                dlog!(
-                    "clipboard",
-                    "gen: unhandled change (read_ok={read_ok}) · formats=[{}]",
-                    formats.join(", ")
-                );
-                if let Some(names) = clipboard::get_virtual_file_names() {
-                    emit.cliplog(format!(
-                        "RDP/가상 파일 복사 감지: {} — CF_HDROP가 아닌 스트리밍 파일(FileContents)이라 아직 동기화하지 못합니다. 포맷=[{}]",
-                        names.join(", "),
-                        formats.join(", ")
-                    ));
-                } else if !read_ok {
-                    emit.cliplog(format!(
-                        "클립보드 읽기 실패 (RDP가 점유 중일 수 있음) · 포맷=[{}]",
-                        formats.join(", ")
-                    ));
-                } else if !formats.is_empty() {
-                    emit.cliplog(format!(
-                        "처리하지 못한 클립보드 변경 · 포맷=[{}]",
-                        formats.join(", ")
-                    ));
+                dlog!("clipboard", "gen: unhandled change · formats=[{}]", formats.join(", "));
+                if !formats.is_empty() {
+                    emit.cliplog(format!("처리하지 못한 클립보드 변경 · 포맷=[{}]", formats.join(", ")));
                 }
             }
         }

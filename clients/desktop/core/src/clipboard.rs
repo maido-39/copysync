@@ -10,14 +10,87 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-/// Bounded open-retry for arboard. `arboard::Clipboard::new()` can transiently fail
-/// when another app (or the RDP redirector) is mid-write and still holds the
-/// clipboard — the *set* path already uses `clipboard_win::new_attempts(10)`, but
-/// the read path had no retry and would silently skip a just-copied generation.
-/// Retries ~5×40ms (~200ms) before giving up; logs the final failure to the
-/// engine debug log so a contended/locked clipboard is observable, not lost.
+/// Bounded, SLEEPING open-retry around every clipboard operation.
+///
+/// Why this exists: on Windows `arboard::Clipboard::new()` is a no-op — the real
+/// `OpenClipboard` happens inside each `get_*`/`set_*`, where arboard retries only
+/// 5×5ms (~25ms) before surfacing `Error::ClipboardOccupied`. And
+/// `clipboard_win::Clipboard::new_attempts(n)` retries with `Sleep(0)` (a yield,
+/// microseconds). Neither covers an RDP session, where `rdpclip` holds the
+/// clipboard for tens of milliseconds while it relays a copy across the channel,
+/// nor a clipboard-sensitive app still finishing its write. So every call here
+/// retries the *operation* on "occupied" with a growing sleep — 40,80,120,160ms
+/// (~400ms) — and logs the final failure so a lost copy is observable.
 const OPEN_ATTEMPTS: u32 = 5;
 const OPEN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Run `op` against a freshly-created arboard handle, retrying while the OS
+/// clipboard is occupied. Any other error (no such content, conversion) is final
+/// for this generation and returned immediately — retrying would only add
+/// contention.
+fn with_clipboard<T>(
+    what: &str,
+    mut op: impl FnMut(&mut arboard::Clipboard) -> std::result::Result<T, arboard::Error>,
+) -> Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match arboard::Clipboard::new().and_then(|mut c| op(&mut c)) {
+            Ok(v) => {
+                if attempt > 1 {
+                    crate::engine::debug_log(
+                        "clipboard",
+                        &format!("{what}: succeeded on attempt {attempt}/{OPEN_ATTEMPTS}"),
+                    );
+                }
+                return Ok(v);
+            }
+            Err(arboard::Error::ClipboardOccupied) if attempt < OPEN_ATTEMPTS => {
+                std::thread::sleep(OPEN_BACKOFF * attempt);
+            }
+            Err(e @ arboard::Error::ClipboardOccupied) => {
+                crate::engine::debug_log(
+                    "clipboard",
+                    &format!("{what}: clipboard still busy after {OPEN_ATTEMPTS} attempts: {e}"),
+                );
+                return Err(anyhow::anyhow!("{what}: clipboard busy: {e}"));
+            }
+            Err(e) => return Err(anyhow::anyhow!("{what}: {e}")),
+        }
+    }
+}
+
+/// Same retry policy for direct `clipboard_win` opens (formats arboard can't do).
+#[cfg(windows)]
+fn open_win(what: &str) -> Result<clipboard_win::Clipboard> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match clipboard_win::Clipboard::new_attempts(1) {
+            Ok(c) => return Ok(c),
+            Err(_) if attempt < OPEN_ATTEMPTS => std::thread::sleep(OPEN_BACKOFF * attempt),
+            Err(e) => {
+                crate::engine::debug_log(
+                    "clipboard",
+                    &format!("{what}: open FAILED after {OPEN_ATTEMPTS} attempts: {e}"),
+                );
+                return Err(anyhow::anyhow!("open clipboard for {what}: {e}"));
+            }
+        }
+    }
+}
+
+/// Number of formats currently on the clipboard (no open needed). `Some(0)` means
+/// the clipboard is genuinely empty — a generation with nothing to read, as
+/// opposed to one we could not read because it was locked.
+#[cfg(windows)]
+pub fn format_count() -> Option<usize> {
+    clipboard_win::raw::count_formats()
+}
+#[cfg(not(windows))]
+pub fn format_count() -> Option<usize> {
+    None
+}
 
 // Standard Win32 clipboard format ids (stable ABI). Used with the no-open
 // `IsClipboardFormatAvailable` probe so we never open the clipboard just to learn
@@ -48,35 +121,6 @@ fn image_available() -> bool {
     is_format_avail(cf::CF_DIBV5) || is_format_avail(cf::CF_DIB)
 }
 
-fn open_clipboard(what: &str) -> Result<arboard::Clipboard> {
-    let mut last_err = None;
-    for attempt in 1..=OPEN_ATTEMPTS {
-        match arboard::Clipboard::new() {
-            Ok(c) => {
-                if attempt > 1 {
-                    crate::engine::debug_log(
-                        "clipboard",
-                        &format!("open for {what}: succeeded on attempt {attempt}/{OPEN_ATTEMPTS}"),
-                    );
-                }
-                return Ok(c);
-            }
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < OPEN_ATTEMPTS {
-                    std::thread::sleep(OPEN_BACKOFF);
-                }
-            }
-        }
-    }
-    let e = last_err.expect("at least one open attempt failed");
-    crate::engine::debug_log(
-        "clipboard",
-        &format!("open for {what}: FAILED after {OPEN_ATTEMPTS} attempts: {e}"),
-    );
-    Err(anyhow::anyhow!("open clipboard for {what}: {e}"))
-}
-
 pub fn get_text() -> Result<String> {
     // Windows: if no text format is advertised, report "not available" WITHOUT
     // opening the clipboard. arboard would also return an error here — but only
@@ -87,18 +131,16 @@ pub fn get_text() -> Result<String> {
     if !text_available() {
         anyhow::bail!("no text format on clipboard");
     }
-    Ok(open_clipboard("get_text")?.get_text()?)
+    with_clipboard("get_text", |c| c.get_text())
 }
 
 pub fn set_text(s: &str) -> Result<()> {
-    open_clipboard("set_text")?.set_text(s.to_string())?;
-    Ok(())
+    with_clipboard("set_text", |c| c.set_text(s.to_string()))
 }
 
 /// Empty the OS clipboard (used by the auto-clear timer after receiving a clip).
 pub fn clear() -> Result<()> {
-    open_clipboard("clear")?.clear()?;
-    Ok(())
+    with_clipboard("clear", |c| c.clear())
 }
 
 /// Set clipboard text and, on Windows, tag it so Clipboard History (Win+V) and
@@ -107,8 +149,7 @@ pub fn clear() -> Result<()> {
 #[cfg(windows)]
 pub fn set_text_sensitive(s: &str) -> Result<()> {
     use clipboard_win::raw;
-    let _clip = clipboard_win::Clipboard::new_attempts(10)
-        .map_err(|e| anyhow::anyhow!("open clipboard: {e}"))?;
+    let _clip = open_win("set_text_sensitive")?;
     raw::empty().map_err(|e| anyhow::anyhow!("empty clipboard: {e}"))?;
     raw::set_string(s).map_err(|e| anyhow::anyhow!("set text: {e}"))?;
     // The mere presence of this format tells clipboard managers to skip the clip.
@@ -139,7 +180,7 @@ pub fn get_image() -> Result<Image> {
     if !image_available() {
         anyhow::bail!("no image format on clipboard");
     }
-    let img = open_clipboard("get_image")?.get_image()?;
+    let img = with_clipboard("get_image", |c| c.get_image())?;
     Ok(Image {
         width: img.width,
         height: img.height,
@@ -170,7 +211,7 @@ pub fn get_files() -> Option<Vec<String>> {
             Ok(f) => { files = Some(f); break; }
             Err(e) => {
                 if attempt < OPEN_ATTEMPTS {
-                    std::thread::sleep(OPEN_BACKOFF);
+                    std::thread::sleep(OPEN_BACKOFF * attempt);
                 } else {
                     crate::engine::debug_log(
                         "clipboard",
@@ -211,7 +252,7 @@ pub fn seq_num() -> Option<u32> {
 /// `CF_HDROP`. Empty off Windows.
 #[cfg(windows)]
 pub fn list_formats() -> Vec<String> {
-    let _clip = match clipboard_win::Clipboard::new_attempts(5) {
+    let _clip = match open_win("list_formats") {
         Ok(c) => c,
         Err(_) => return vec!["<clipboard busy>".to_string()],
     };
@@ -232,10 +273,12 @@ pub fn list_formats() -> Vec<String> {
 pub fn get_virtual_file_names() -> Option<Vec<String>> {
     use clipboard_win::raw;
     let fmt = raw::register_format("FileGroupDescriptorW")?.get();
-    let _clip = clipboard_win::Clipboard::new_attempts(5).ok()?;
+    // Probe WITHOUT opening: on every ordinary copy this format is absent, and an
+    // open here would only add contention with rdpclip / the owning app.
     if !raw::is_format_avail(fmt) {
         return None;
     }
+    let _clip = open_win("get_virtual_file_names").ok()?;
     let mut buf = Vec::new();
     raw::get_vec(fmt, &mut buf).ok()?;
     if buf.len() < 4 {
@@ -278,8 +321,7 @@ pub fn get_virtual_file_names() -> Option<Vec<String>> {
 /// received file is immediately pasteable. No-op off Windows.
 #[cfg(windows)]
 pub fn set_files(paths: &[String]) -> Result<()> {
-    let _clip = clipboard_win::Clipboard::new_attempts(10)
-        .map_err(|e| anyhow::anyhow!("open clipboard: {e}"))?;
+    let _clip = open_win("set_files")?;
     clipboard_win::raw::empty().map_err(|e| anyhow::anyhow!("empty clipboard: {e}"))?;
     clipboard_win::raw::set_file_list(paths).map_err(|e| anyhow::anyhow!("set CF_HDROP: {e}"))?;
     Ok(())
@@ -291,12 +333,13 @@ pub fn set_files(_paths: &[String]) -> Result<()> {
 }
 
 pub fn set_image(img: &Image) -> Result<()> {
-    open_clipboard("set_image")?.set_image(arboard::ImageData {
-        width: img.width,
-        height: img.height,
-        bytes: std::borrow::Cow::Borrowed(&img.rgba),
-    })?;
-    Ok(())
+    with_clipboard("set_image", |c| {
+        c.set_image(arboard::ImageData {
+            width: img.width,
+            height: img.height,
+            bytes: std::borrow::Cow::Borrowed(&img.rgba),
+        })
+    })
 }
 
 /// Read the clipboard's rich-text (HTML) representation, if any.
@@ -313,14 +356,12 @@ pub fn get_html() -> Result<String> {
             anyhow::bail!("no HTML format on clipboard");
         }
     }
-    Ok(open_clipboard("get_html")?.get().html()?)
+    with_clipboard("get_html", |c| c.get().html())
 }
 
 /// Set both an HTML representation and a plain-text fallback (`alt`).
 pub fn set_html(html: &str, alt: &str) -> Result<()> {
-    open_clipboard("set_html")?
-        .set_html(html.to_string(), Some(alt.to_string()))?;
-    Ok(())
+    with_clipboard("set_html", |c| c.set_html(html.to_string(), Some(alt.to_string())))
 }
 
 /// Encode a raw RGBA clipboard image to PNG bytes (for the blob channel).

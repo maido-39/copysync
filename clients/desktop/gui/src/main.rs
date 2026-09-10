@@ -1012,6 +1012,11 @@ struct App {
 
     // one-time post-connect bootstrap (initial history/roster pull)
     bootstrapped: bool,
+
+    /// Window hidden to the tray (`Visible(false)`). eframe keeps calling
+    /// `update()` for a hidden window — it only sleeps when MINIMIZED — so we
+    /// track this ourselves and skip all layout/painting while hidden.
+    hidden: bool,
 }
 
 impl App {
@@ -1086,6 +1091,7 @@ impl App {
             autostart_on,
             bg: BgImage::from_prefs(&prefs),
             bootstrapped: false,
+            hidden: false,
         };
         // Stash any init warnings so they show up once recording is on / forced.
         for line in init_log {
@@ -1112,9 +1118,11 @@ impl App {
 
     /// Bring the window back to the foreground (tray "열기", left-click, or the
     /// quick-panel hotkey). Un-hides it and asks the WM for focus.
-    fn show_window(&self, ctx: &egui::Context) {
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     /// Full quit (tray "종료"): tell the agent to shut down (best-effort), then
@@ -1537,29 +1545,6 @@ fn chrono_lite_now() -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Rebuild the wallpaper texture first if its decode inputs changed (debounced
-        // — never per-frame). Done before `apply_theme` so the card-opacity decision
-        // below sees whether a wallpaper is actually loaded this frame.
-        self.refresh_wallpaper(ctx);
-
-        // Re-assert the "Warm Trust" visuals every frame. It's cheap (a const
-        // palette pick) and keeps "system" mode tracking the OS dark/light flag,
-        // which eframe can flip out from under us between frames. When a wallpaper
-        // is set it also lowers card/panel fill alpha by `card_opacity`.
-        self.apply_theme(ctx);
-
-        // Wallpaper + scrim backdrop: painted ONCE into the background layer over
-        // the whole window, beneath every panel. The top bar and central panel draw
-        // into higher content layers, so their (now translucent) fills composite
-        // over this — giving the cards, top bar, and central area one uniform
-        // wallpaper+scrim backdrop. No-op (and zero cost) when no wallpaper is set.
-        if self.has_wallpaper() {
-            let pal = self.palette(ctx);
-            let screen = ctx.screen_rect();
-            let painter = ctx.layer_painter(LayerId::background());
-            self.paint_backdrop(&painter, screen, &pal);
-        }
-
         // Create the tray lazily on the first frame: on Windows the tray needs a
         // running message loop, which only exists once eframe's event loop is up
         // (i.e. inside `update`), not at construction time. Best-effort.
@@ -1603,6 +1588,7 @@ impl eframe::App for App {
             if self.tray.is_some() || self.hotkey_current.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
             } else {
                 self.really_quit();
             }
@@ -1615,6 +1601,37 @@ impl eframe::App for App {
         // Keep `update()` ticking while idle so the tray/hotkey channels above
         // are polled even with no input events (otherwise egui sleeps).
         ctx.request_repaint_after(Duration::from_millis(200));
+
+        // Hidden to the tray: the channel pumps above have run; skip EVERYTHING
+        // visual. Without this the full layout + wallpaper blit + theme reset +
+        // buffer swap ran 5×/s for weeks on a software rasterizer (RDP / WARP /
+        // llvmpipe) for a window nobody can see.
+        if self.hidden {
+            return;
+        }
+
+        // Rebuild the wallpaper texture first if its decode inputs changed (debounced
+        // — never per-frame). Done before `apply_theme` so the card-opacity decision
+        // below sees whether a wallpaper is actually loaded this frame.
+        self.refresh_wallpaper(ctx);
+
+        // Re-assert the "Warm Trust" visuals every frame. It's cheap (a const
+        // palette pick) and keeps "system" mode tracking the OS dark/light flag,
+        // which eframe can flip out from under us between frames. When a wallpaper
+        // is set it also lowers card/panel fill alpha by `card_opacity`.
+        self.apply_theme(ctx);
+
+        // Wallpaper + scrim backdrop: painted ONCE into the background layer over
+        // the whole window, beneath every panel. The top bar and central panel draw
+        // into higher content layers, so their (now translucent) fills composite
+        // over this — giving the cards, top bar, and central area one uniform
+        // wallpaper+scrim backdrop. No-op (and zero cost) when no wallpaper is set.
+        if self.has_wallpaper() {
+            let pal = self.palette(ctx);
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(LayerId::background());
+            self.paint_backdrop(&painter, screen, &pal);
+        }
 
         // Expire toasts older than ~5s.
         self.toasts.retain(|t| t.spawned.elapsed() < Duration::from_secs(5));
@@ -2811,6 +2828,24 @@ fn main() -> eframe::Result<()> {
             // Prefer (not Require) HW accel so a weak driver degrades instead of failing.
             hardware_acceleration: eframe::HardwareAcceleration::Preferred,
             renderer,
+            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                // egui-wgpu's default answers Lost/Outdated with SkipFrame and only
+                // rebuilds the surface on a resize. On the WARP/llvmpipe fallback
+                // an RDP reconnect or a GPU/driver reset (TDR) reports Lost at the
+                // SAME size, so nothing ever repainted until the user resized the
+                // window. Recreate the surface instead.
+                on_surface_error: std::sync::Arc::new(|err| {
+                    use eframe::egui_wgpu::SurfaceErrorAction;
+                    use eframe::wgpu::SurfaceError;
+                    match err {
+                        SurfaceError::Lost | SurfaceError::Outdated => {
+                            SurfaceErrorAction::RecreateSurface
+                        }
+                        _ => SurfaceErrorAction::SkipFrame,
+                    }
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         };
         eframe::run_native(

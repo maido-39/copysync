@@ -10,6 +10,12 @@
 //!   copysync-agent serve    # serve
 //!   copysync-agent ping     # connect, GetStatus, print the reply (self-test)
 
+// Release builds are a GUI-subsystem executable so the login-autostart Run entry
+// (which launches `copysync-agent.exe serve` directly, NOT via the GUI's
+// CREATE_NO_WINDOW spawn) never flashes a console window. CLI subcommands
+// re-attach to the parent's console (see `attach_parent_console`).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1085,15 +1091,32 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+/// With `windows_subsystem = "windows"` the process starts with no console, so
+/// the CLI subcommands would print into the void. Attach to the parent's console
+/// (the terminal the user typed into); a no-op when there is none. Rust's stdout
+/// re-resolves its handle on each write, so `println!` works after this.
+#[cfg(windows)]
+fn attach_parent_console() {
+    extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
+    let cmd = args.get(1).map(String::as_str);
+    if !matches!(cmd, Some("serve") | None) {
+        attach_parent_console();
+    }
+    match cmd {
         Some("serve") | None => {
-            // Detach from any console so the background daemon never shows a
-            // terminal window — covers login-autostart + double-click. (The GUI
-            // already spawns us with CREATE_NO_WINDOW.) Only the serve daemon hits
-            // this arm, so the CLI subcommands below keep their stdout.
-            #[cfg(windows)]
+            // Debug builds are console executables: detach so the daemon never
+            // shows a terminal window (release builds have no console at all).
+            #[cfg(all(windows, debug_assertions))]
             {
                 extern "system" {
                     fn FreeConsole() -> i32;
