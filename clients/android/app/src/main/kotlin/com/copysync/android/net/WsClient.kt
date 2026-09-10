@@ -26,6 +26,7 @@ class WsClient(private val client: OkHttpClient) {
         val req = Request.Builder().url(wsUrl).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                wasOpen = true
                 connected.value = true
                 DebugLog.v("ws") { "connect success (HTTP ${response.code} ${response.message})" }
                 listener.onOpen()
@@ -75,11 +76,24 @@ class WsClient(private val client: OkHttpClient) {
 
     private fun sendRaw(frame: String): Boolean = ws?.send(frame) ?: false
 
+    /** Set once onOpen fired; a socket that never opened is cancelled, not closed. */
+    @Volatile private var wasOpen = false
+
     fun close() {
-        DebugLog.v("ws") { "disconnect (close) — client-initiated, sending code 1000" }
-        ws?.close(1000, null)
+        val w = ws
         ws = null
         connected.value = false
+        if (w == null) return
+        if (wasOpen) {
+            DebugLog.v("ws") { "disconnect (close) — client-initiated, sending code 1000" }
+            w.close(1000, null)
+        } else {
+            // close() on a socket still CONNECTING makes OkHttp finish the connect,
+            // fire onOpen (stale — after we've moved on), then close. cancel()
+            // aborts it without any further callbacks.
+            DebugLog.v("ws") { "disconnect (cancel) — socket never opened" }
+            w.cancel()
+        }
     }
 
     companion object {

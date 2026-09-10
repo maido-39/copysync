@@ -59,15 +59,28 @@ pub async fn connect(
         protocol::T_HELLO_OK => Ok((ws, serde_json::from_value(d)?)),
         protocol::T_HELLO_ERR => {
             let he: HelloErr = serde_json::from_value(d).unwrap_or_default();
-            Err(anyhow!(
-                "server rejected connection: {} ({})",
-                he.message,
-                he.code
-            ))
+            Err(HelloRejected { code: he.code, message: he.message }.into())
         }
         other => Err(anyhow!("unexpected first frame {other:?}")),
     }
 }
+
+/// The server answered our hello with `hello_err`. Typed (not just an `anyhow`
+/// string) so the engine can tell an auth rejection — which retrying the same
+/// token every 30s can never fix — from a transient connect failure.
+#[derive(Debug, Clone)]
+pub struct HelloRejected {
+    pub code: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for HelloRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "server rejected connection: {} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for HelloRejected {}
 
 /// Send one control frame.
 pub async fn send<T: Serialize>(ws: &mut Ws, t: &str, d: &T) -> Result<()> {

@@ -182,11 +182,31 @@ fn connect() -> Result<Stream> {
     Ok(Stream::connect(name)?)
 }
 
+/// Upper bound on any UI-thread IPC round-trip. The agent normally answers in
+/// microseconds; this only matters when it is wedged (a keyring prompt, lock
+/// contention under a SQLite scan) — before this, the GUI froze with it.
+const IPC_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// [`request_blocking`] on a worker thread with a deadline, so the UI thread can
+/// never hang on the agent. A timed-out worker finishes (or errors) on its own
+/// once the socket does; its late reply is simply dropped.
+fn request(req: &Request) -> Result<Response> {
+    let req = req.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(request_blocking(&req));
+    });
+    match rx.recv_timeout(IPC_TIMEOUT) {
+        Ok(r) => r,
+        Err(_) => Err(anyhow!("에이전트 응답 없음 ({}초 초과)", IPC_TIMEOUT.as_secs())),
+    }
+}
+
 /// One short-lived request/reply round-trip. Opens a connection, writes the
 /// request line, reads exactly ONE reply line, and parses it as
 /// `Outbound::Reply(Response)`. Pushed events on a fresh (un-subscribed)
 /// connection won't appear, so the first line is always our reply.
-fn request(req: &Request) -> Result<Response> {
+fn request_blocking(req: &Request) -> Result<Response> {
     let conn = connect().context("connect to agent (is it running?)")?;
     let mut reader = BufReader::new(conn);
     let line = serde_json::to_string(req)? + "\n";
@@ -1433,6 +1453,8 @@ impl App {
         while let Ok(ev) = self.events_rx.try_recv() {
             events.push(ev);
         }
+        // One history reload per frame, however many clips arrived in the burst.
+        let mut history_dirty = false;
         for ev in events {
             match ev {
                 Event::Status(s) => {
@@ -1461,14 +1483,18 @@ impl App {
                     } else {
                         self.logline(false, format!("클립 {} {}", info.direction, info.kind));
                         // A new clip likely changed history → refresh on the
-                        // 기록 tab; cheap local-socket call.
-                        if self.tab == Tab::History {
-                            self.reload_history();
-                        }
+                        // 기록 tab (coalesced below).
+                        history_dirty = true;
                     }
                 }
                 Event::Reconnect { info } => {
                     self.logline(true, format!("재연결: {info}"));
+                    // The event stream to the AGENT dropped: whatever the last
+                    // snapshot said, we can't currently know the sync state, and
+                    // the agent may be gone. Show that instead of a stale "연결됨"
+                    // until the next Status event re-adopts the truth.
+                    self.status.connected = false;
+                    self.status.reconnecting = true;
                 }
                 Event::Error { message } => {
                     self.logline(true, format!("오류: {message}"));
@@ -1490,6 +1516,9 @@ impl App {
                     self.logline(false, msg);
                 }
             }
+        }
+        if history_dirty && self.tab == Tab::History {
+            self.reload_history();
         }
     }
 

@@ -248,12 +248,32 @@ private fun ConnectionTab(onUnpair: () -> Unit) {
     val connected by SyncState.connected.collectAsState()
     val running by SyncState.running.collectAsState()
     val lastEvent by SyncState.lastEvent.collectAsState()
+    val needsRepairLive by SyncState.needsRepair.collectAsState()
+    // Persisted copy: the service stops itself on an auth rejection, so after a
+    // process restart only the pref remembers why sync is off.
+    val needsRepair = needsRepairLive || remember { settings.needsRepair }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("CopySync", style = MaterialTheme.typography.headlineMedium)
+        if (needsRepair) {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                ),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("서버가 이 기기의 인증을 거부했습니다", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "토큰이 만료되었거나 서버에서 기기가 삭제되었습니다. 동기화가 중지되었습니다 — 아래 '페어링 해제' 후 다시 페어링하세요.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        }
         // Status pill (DESIGN.md): tinted container + leading colored dot + label
         // drawn in the status color. connected=success, running-but-not-connected
         // =warn (재연결 중), stopped/offline=danger. Never white-on-fill.
@@ -540,7 +560,7 @@ private fun SettingsTab() {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = {
                         Secrets(ctx).e2ePass = e2ePass.ifBlank { null }
-                        SyncService.stop(ctx); SyncService.start(ctx)
+                        SyncService.restart(ctx)
                     }) { Text("적용 후 재시작") }
                     Text(if (e2ePass.isBlank()) "현재: 꺼짐" else "현재: 켜짐", style = MaterialTheme.typography.bodySmall)
                 }

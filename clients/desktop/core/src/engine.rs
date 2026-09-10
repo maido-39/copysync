@@ -249,6 +249,8 @@ enum SendOutcome {
 /// whatever they copied since would be worse than the lost clip.
 const ACK_RESEND_MAX_AGE: Duration = Duration::from_secs(60);
 const PENDING_ACKS_MAX: usize = 32;
+/// Reconnect wait after the server said `unauthorized` (vs. the ≤30s normal backoff).
+const AUTH_REJECTED_BACKOFF: Duration = Duration::from_secs(300);
 
 /// Result of an OFF-LOOP blob network op, sent back to the connection's `select!`
 /// loop over an internal channel. Moving `put_blob`/`get_blob` off the loop (into
@@ -854,6 +856,7 @@ pub async fn run(
 
     loop {
         dlog!("ws", "connect: dialing {} (attempt #{attempt})", cfg.server_url);
+        let mut auth_rejected = false;
         let conn = tokio::select! {
             r = tokio::time::timeout(
                 CONNECT_TIMEOUT,
@@ -1203,13 +1206,22 @@ pub async fn run(
             Err(e) => {
                 eprintln!("connect failed: {e}");
                 dlog!("ws", "connect: FAILED — {e}");
-                emit.error(format!("연결 실패 — 재시도 중: {e}"));
+                match e.downcast_ref::<ws::HelloRejected>() {
+                    Some(rej) if rej.code == "unauthorized" => {
+                        // Retrying the same token every 30s cannot fix a revoked or
+                        // retired token; it only spams the server. Say what is wrong
+                        // and back off for a long time (a manual 재연결 still works).
+                        auth_rejected = true;
+                        emit.error("서버가 이 기기의 인증을 거부했습니다 — 토큰이 만료되었거나 서버에서 기기가 삭제되었습니다. 설정 → 기기 페어링에서 다시 페어링하세요. (5분 후 자동 재시도)".to_string());
+                    }
+                    _ => emit.error(format!("연결 실패 — 재시도 중: {e}")),
+                }
             }
         }
         // Exponential backoff with jitter (1→2→4…→30s), surfaced to the UI; a
         // manual "재연결" (reconnect.notified) skips the wait.
         attempt = attempt.saturating_add(1);
-        let delay = backoff_delay(attempt);
+        let delay = if auth_rejected { AUTH_REJECTED_BACKOFF } else { backoff_delay(attempt) };
         dlog!("ws", "reconnect: backoff attempt #{attempt}, waiting {}ms", delay.as_millis());
         let snap = {
             let mut s = status.lock().unwrap_or_else(|e| e.into_inner());

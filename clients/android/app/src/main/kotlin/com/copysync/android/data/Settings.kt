@@ -61,6 +61,14 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_BATT_ASKED, false)
         set(v) = prefs.edit().putBoolean(KEY_BATT_ASKED, v).apply()
 
+    /** The server rejected our credentials (token revoked/expired, device deleted):
+     *  the service stopped itself and the user must re-pair. Persisted so the
+     *  banner survives process death; cleared by the next successful hello_ok
+     *  and by [clear] (unpair). */
+    var needsRepair: Boolean
+        get() = prefs.getBoolean(KEY_NEEDS_REPAIR, false)
+        set(v) = prefs.edit().putBoolean(KEY_NEEDS_REPAIR, v).apply()
+
     // ---- theme / appearance ----
     var themeMode: String
         get() = prefs.getString(KEY_THEME, "system") ?: "system"
@@ -106,6 +114,7 @@ class Settings(context: Context) {
         const val KEY_AUTOCLEAR = "autoClearSeconds"
         const val KEY_VERBOSE = "verboseDebug"
         const val KEY_BATT_ASKED = "batteryOptAsked"
+        const val KEY_NEEDS_REPAIR = "needsRepair"
         const val KEY_THEME = "themeMode"
         const val KEY_BG = "bgImagePath"
         const val KEY_BRIGHT = "bgBrightness"

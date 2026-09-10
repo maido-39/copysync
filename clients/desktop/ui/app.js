@@ -131,31 +131,55 @@ function itemHtml(e, i) {
     <div class="body"><div class="preview">${head}</div><div class="meta">${meta}</div></div>
   </div>`;
 }
+// Thumbnail/preview cache keyed by path: every history reload (each clip event,
+// each search keystroke) re-decoded EVERY image row before this. Bounded.
+const previewCache = new Map();
+const PREVIEW_CACHE_MAX = 300;
+function cachePreview(path, v) {
+  if (previewCache.size >= PREVIEW_CACHE_MAX) previewCache.delete(previewCache.keys().next().value);
+  previewCache.set(path, v);
+}
 function hydrate() {
   document.querySelectorAll("#hist-list [data-i]").forEach((el) => {
     const e = lastRows[+el.dataset.i];
     if (!e) return;
     const path = itemPath(e);
     if (!path) return;
-    if (el.tagName === "IMG") invoke("thumbnail", { path }).then((d) => { if (d) el.src = d; }).catch((err) => dbgErr("thumbnail", err, "path=" + path));
-    else invoke("text_preview", { path }).then((t) => { if (t) el.textContent = t; }).catch((err) => dbgErr("text_preview", err, "path=" + path));
+    const cached = previewCache.get(path);
+    if (cached !== undefined) {
+      if (el.tagName === "IMG") { if (cached) el.src = cached; } else if (cached) el.textContent = cached;
+      return;
+    }
+    if (el.tagName === "IMG") invoke("thumbnail", { path }).then((d) => { cachePreview(path, d || ""); if (d) el.src = d; }).catch((err) => dbgErr("thumbnail", err, "path=" + path));
+    else invoke("text_preview", { path }).then((t) => { cachePreview(path, t || ""); if (t) el.textContent = t; }).catch((err) => dbgErr("text_preview", err, "path=" + path));
   });
 }
+// Monotonic request id: a slow earlier reload must not overwrite a newer one.
+let historyReq = 0;
 async function loadHistory() {
   const q = $("#search").value;
+  const my = ++historyReq;
   try {
-    lastRows = await invoke("get_history", { query: q || null });
+    const rows = await invoke("get_history", { query: q || null });
+    if (my !== historyReq) return; // superseded
+    lastRows = rows;
     dbg("기록 로드 " + lastRows.length + "건 (검색=" + (q || "·") + ")");
     $("#hist-list").innerHTML = lastRows.length
       ? lastRows.map((e, i) => itemHtml(e, i)).join("")
       : `<div class="empty">기록이 없습니다.</div>`;
     hydrate();
   } catch (e) {
+    if (my !== historyReq) return;
     dbgErr("get_history", e, "query=" + (q || ""));
     $("#hist-list").innerHTML = `<div class="empty">${esc(String(e))}</div>`;
   }
 }
-$("#search").addEventListener("input", () => loadHistory());
+// Debounced: one query per pause in typing, not one per keystroke.
+let searchTimer = null;
+$("#search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadHistory, 150);
+});
 $("#refresh").addEventListener("click", () => loadHistory());
 
 // ---- send text

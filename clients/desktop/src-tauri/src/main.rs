@@ -337,21 +337,39 @@ fn set_targets(state: State<'_, AppState>, ids: Vec<String>) {
     *state.targets.lock().unwrap_or_else(|e| e.into_inner()) = t;
 }
 
+// The three history commands below are `async` + `spawn_blocking`: a non-async
+// Tauri command runs INLINE on the main thread, and `thumbnail` decodes up to a
+// 60 MB image there. Worse, the engine's status emitter rebuilds the tray menu
+// (a main-thread dispatch), so a thumbnail decode stalled the engine actor —
+// and its WS ping/pong — for its whole duration.
+
 #[tauri::command]
-fn get_history(state: State<'_, AppState>, query: Option<String>) -> Result<Vec<Entry>, String> {
-    let h = state.hist.lock().unwrap_or_else(|e| e.into_inner());
-    match query {
-        Some(q) if !q.trim().is_empty() => h.search(q.trim(), 200),
-        _ => h.recent(200),
-    }
-    .map_err(|e| e.to_string())
+async fn get_history(state: State<'_, AppState>, query: Option<String>) -> Result<Vec<Entry>, String> {
+    let hist = state.hist.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let h = hist.lock().unwrap_or_else(|e| e.into_inner());
+        match query {
+            Some(q) if !q.trim().is_empty() => h.search(q.trim(), 200),
+            _ => h.recent(200),
+        }
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// A small PNG data-URI thumbnail of an image file, for history previews.
 #[tauri::command]
-fn thumbnail(path: String) -> Option<String> {
+async fn thumbnail(path: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || thumbnail_sync(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn thumbnail_sync(path: &str) -> Option<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let data = std::fs::read(&path).ok()?;
+    let data = std::fs::read(path).ok()?;
     if data.is_empty() || data.len() > 60_000_000 {
         return None;
     }
@@ -364,13 +382,18 @@ fn thumbnail(path: String) -> Option<String> {
 
 /// First ~600 chars of a text file, for history previews.
 #[tauri::command]
-fn text_preview(path: String) -> Option<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(&path).ok()?;
-    let mut buf = vec![0u8; 8192];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
-    Some(String::from_utf8_lossy(&buf).chars().take(600).collect())
+async fn text_preview(path: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&path).ok()?;
+        let mut buf = vec![0u8; 8192];
+        let n = f.read(&mut buf).ok()?;
+        buf.truncate(n);
+        Some(String::from_utf8_lossy(&buf).chars().take(600).collect::<String>())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]

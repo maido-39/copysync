@@ -50,6 +50,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -375,6 +377,17 @@ class SyncService : Service() {
             startCapture()
             startConnectLoop()
         }
+        if (intent?.action == ACTION_RESTART) {
+            // "적용 후 재시작" used to be stop()+start(): with both intents already
+            // queued, the STOP's stopSelf() won and the service just ended. Apply
+            // in place instead: forget the derived E2E key (re-derived from the
+            // new passphrase on the next hello_ok) and redial.
+            keyChecked = false
+            key = null
+            kid = ""
+            DebugLog.i("restart requested — re-deriving E2E key + reconnecting")
+            forceReconnect("restart")
+        }
         if (intent?.action == ACTION_SHARE_FILE) {
             handleShare(intent)
         }
@@ -673,12 +686,29 @@ class SyncService : Service() {
                     ws = w
                     blob = BlobClient(client, url, token)
                     blobPull = BlobClient(httpPullClient!!, url, token)
+                    // Inbound handling is split in two: CLIP frames go through a
+                    // per-session ORDERED worker (one at a time — a later clip must not
+                    // overtake an earlier one on the clipboard), while control frames
+                    // (ack, presence, roster, token_rotate) are handled right on the
+                    // collector. Before, everything was serialized behind one handle():
+                    // an on-demand preview pull (up to 135s) blocked all inbound, the
+                    // 128-frame buffer overflowed, and a token_rotate dropped there
+                    // meant the NEXT reconnect was refused.
+                    val clipQueue = Channel<Envelope>(256, BufferOverflow.DROP_OLDEST)
                     val incomingJob = launch {
-                        // Guard each frame: one throwing/unparseable frame must not kill
-                        // the whole receive loop (it'd silently stop all inbound sync).
+                        launch {
+                            for (env in clipQueue) {
+                                runCatching { handle(env) }
+                                    .onFailure { DebugLog.e("ws", "수신 클립 처리 오류", it) }
+                            }
+                        }
                         w.incoming.collect { env ->
-                            runCatching { handle(env) }
-                                .onFailure { DebugLog.e("ws", "수신 프레임 처리 오류(${env.t})", it) }
+                            if (env.t == MsgType.CLIP) {
+                                clipQueue.trySend(env)
+                            } else {
+                                runCatching { handle(env) }
+                                    .onFailure { DebugLog.e("ws", "수신 프레임 처리 오류(${env.t})", it) }
+                            }
                         }
                     }
                     // try/finally so the collector coroutine + socket are torn down on
@@ -692,7 +722,12 @@ class SyncService : Service() {
                         DebugLog.v("ws") { "connect attempt #$attempt → $wsUrl (net=${networkType()}, backoff=${backoff}ms)" }
                         update("connecting…")
                         w.connect(wsUrl, object : WsClient.Listener {
+                            // Session guard: OkHttp can deliver a STALE onOpen/onClosed for
+                            // a socket we already abandoned (close() on a connecting socket
+                            // completes the connect first), clobbering the NEW session's
+                            // connected flag / status text.
                             override fun onOpen() {
+                                if (ws !== w) { DebugLog.v("ws") { "stale onOpen ignored" }; return }
                                 SyncState.connected.value = true
                                 DebugLog.v("ws") { "onOpen → sending hello (dev=$devId, net=${networkType()})" }
                                 w.sendHello(
@@ -702,6 +737,7 @@ class SyncService : Service() {
                             }
 
                             override fun onClosed(reason: String) {
+                                if (ws !== w) { DebugLog.v("ws") { "stale onClosed ignored ($reason)" }; return }
                                 SyncState.connected.value = false
                                 DebugLog.w("연결 끊김: $reason · 자동 재연결 시도")
                                 update("disconnected: $reason")
@@ -723,6 +759,7 @@ class SyncService : Service() {
                         SyncState.connected.value = false
                         DebugLog.v("ws") { "session ended (running=${SyncState.running.value}); tearing down socket" }
                         incomingJob.cancel()
+                        clipQueue.close()
                         w.close()
                         blob = null
                         blobPull = null
@@ -755,6 +792,8 @@ class SyncService : Service() {
                 threshold = ok?.onDemandThreshold ?: 0
                 settings.onDemandThreshold = threshold
                 maxMsg = ok?.maxMsg ?: 0
+                if (settings.needsRepair) settings.needsRepair = false
+                SyncState.needsRepair.value = false
                 if (ok?.e2e == true) {
                     // The server rejects every plaintext clip while E2E is enforced;
                     // without a local passphrase every copy would "send" into nothing.
@@ -944,8 +983,13 @@ class SyncService : Service() {
                 // instead of spinning forever re-sending it.
                 if (code == "unauthorized" || code == "bad_hello") {
                     SyncState.needsRepair.value = true
+                    settings.needsRepair = true
                     SyncState.running.value = false
-                    DebugLog.w("auth rejected ($code) — re-pair required; stopping reconnect loop")
+                    DebugLog.w("auth rejected ($code) — re-pair required; stopping service")
+                    // Stopping only the loop left a zombie foreground service holding
+                    // the CPU wakelock + high-perf Wi-Fi lock with zero networking, for
+                    // days. stopSelf → onDestroy releases locks, capture, callbacks.
+                    stopSelf()
                 }
             }
             else -> DebugLog.w("unhandled frame type: ${env.t}")
@@ -1005,6 +1049,7 @@ class SyncService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.copysync.android.STOP"
+        const val ACTION_RESTART = "com.copysync.android.RESTART"
         const val ACTION_SHARE_FILE = "com.copysync.android.SHARE_FILE"
         const val ACTION_SET_POOL = "com.copysync.android.SET_POOL"
         const val EXTRA_POOL = "pool"
@@ -1037,6 +1082,12 @@ class SyncService : Service() {
 
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, SyncService::class.java).apply { action = ACTION_STOP })
+        }
+
+        /** Re-read secrets (E2E passphrase) and reconnect without stopping the service. */
+        fun restart(ctx: Context) {
+            val i = Intent(ctx, SyncService::class.java).apply { action = ACTION_RESTART }
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
     }
 }
