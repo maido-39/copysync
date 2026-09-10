@@ -102,3 +102,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]string{"error": code, "message": msg})
 }
+
+// jsonBodyLimit caps every JSON request body. The unauthenticated endpoints
+// (login, pair/claim) otherwise let a single request allocate an arbitrarily
+// large string; 256 KiB is far above any legitimate body (a broadcast text is
+// bounded by the 64 KiB WS frame limit).
+const jsonBodyLimit = 256 << 10
+
+// decodeJSON decodes r's body into v with the size cap applied first.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, jsonBodyLimit)
+	return json.NewDecoder(r.Body).Decode(v)
+}

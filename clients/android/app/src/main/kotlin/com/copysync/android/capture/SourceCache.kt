@@ -43,6 +43,9 @@ object SourceCache {
         }
         val dest = File(dir, sha)
         if (dest.exists()) tmp.delete() else tmp.renameTo(dest)
+        // Touch so LRU eviction treats a re-shared file as fresh, then prune.
+        dest.setLastModified(System.currentTimeMillis())
+        ClipCache.prune(dir, ClipCache.SRC_CAP_BYTES)
         return Captured.Binary(dest, mime, name, size, sha)
     }
 

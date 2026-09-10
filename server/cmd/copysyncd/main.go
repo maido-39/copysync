@@ -93,7 +93,10 @@ func run(cfg config.Config, log *slog.Logger) error {
 	hubCtx, cancelHub := context.WithCancel(context.Background())
 	defer cancelHub()
 	go h.Run(hubCtx)
-	go housekeeping(ctx, st, blobStore, log)
+	// gcKick lets the blob PUT handler request an early housekeeping pass when
+	// the store crosses its cap (buffered 1, non-blocking send: coalesces bursts).
+	gcKick := make(chan struct{}, 1)
+	go housekeeping(ctx, st, blobStore, log, gcKick)
 
 	validate := func(id model.DeviceID, token string) (model.Device, bool) {
 		dev, found, err := st.GetDevice(id)
@@ -222,6 +225,12 @@ func run(cfg config.Config, log *slog.Logger) error {
 		ValidateBlobToken: validateBlobToken,
 		DataDir:           cfg.DataDir,
 		Debug:             debug,
+		KickGC: func() {
+			select {
+			case gcKick <- struct{}{}:
+			default:
+			}
+		},
 	})
 
 	srv := &http.Server{
@@ -281,14 +290,24 @@ func seedAdmin(st *store.Store, cfg config.Config, log *slog.Logger) error {
 	return nil
 }
 
-func housekeeping(ctx context.Context, st *store.Store, blobStore *blob.FsBlobStore, log *slog.Logger) {
+func housekeeping(ctx context.Context, st *store.Store, blobStore *blob.FsBlobStore, log *slog.Logger, kick <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
+	var lastKicked time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			housekeepOnce(st, blobStore, log)
+		case <-kick:
+			// Early pass requested by the blob channel (store over cap). Rate-limit
+			// so a burst of uploads at the cap can't turn into back-to-back walks.
+			if time.Since(lastKicked) < 30*time.Second {
+				continue
+			}
+			lastKicked = time.Now()
+			log.Info("blob store over cap: running early housekeeping pass")
 			housekeepOnce(st, blobStore, log)
 		}
 	}

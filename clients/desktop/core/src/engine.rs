@@ -140,8 +140,98 @@ pub enum Cmd {
 
 /// A blob held for on-demand upload when the server asks (`blob_request`).
 pub enum Hold {
-    Sealed(Vec<u8>), // E2E: exact ciphertext (sha must match what was advertised)
-    Plain(PathBuf),  // plaintext: re-read on demand
+    /// E2E: exact ciphertext (its sha was advertised) parked ON DISK under
+    /// `data_dir/on-demand/<sha>`. On-demand is the LARGE-file path, so keeping
+    /// the ciphertext in RAM (as before) meant a 2 GB video = 2 GB resident for
+    /// as long as the hold lived, ×64 ring slots. The file is removed on drop
+    /// (served, evicted, or engine stop).
+    SealedFile(PathBuf),
+    /// E2E fallback when the on-demand dir is unwritable: ciphertext in RAM.
+    Sealed(Vec<u8>),
+    /// Plaintext: re-read the user's file on demand.
+    Plain(PathBuf),
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Hold::SealedFile(p) = self {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// What the actor keeps while DISCONNECTED (dialing, backing off). The clipboard
+/// thread keeps sending `Cmd`s regardless, and before this they piled up unread
+/// in the unbounded channel — every `LocalImage` a full RGBA frame — for as long
+/// as the laptop was off the LAN, then all replayed in order on reconnect. Only
+/// the NEWEST local clip of each kind is worth syncing once we're back (peers
+/// would end up holding the last one anyway), so keep exactly that; explicit UI
+/// sends are kept in order but bounded; a pool change keeps only the last.
+#[derive(Default)]
+struct OfflineStash {
+    n: u64,
+    text: Option<(u64, Cmd)>,
+    image: Option<(u64, Cmd)>,
+    files: Option<(u64, Cmd)>,
+    pool: Option<Cmd>,
+    ui: VecDeque<Cmd>,
+    dropped: usize,
+}
+
+impl OfflineStash {
+    const MAX_UI: usize = 16;
+
+    fn push(&mut self, c: Cmd) {
+        self.n += 1;
+        let n = self.n;
+        let slot = match &c {
+            Cmd::LocalText { .. } => &mut self.text,
+            Cmd::LocalImage(_) => &mut self.image,
+            Cmd::LocalFiles(_) => &mut self.files,
+            Cmd::SetPool(_) => {
+                self.pool = Some(c);
+                return;
+            }
+            Cmd::SendText(_) | Cmd::SendFile(_) => {
+                self.ui.push_back(c);
+                if self.ui.len() > Self::MAX_UI {
+                    self.ui.pop_front();
+                    self.dropped += 1;
+                }
+                return;
+            }
+        };
+        if slot.replace((n, c)).is_some() {
+            self.dropped += 1;
+        }
+    }
+
+    /// Park on the command receiver, stashing everything, until the channel
+    /// closes (host shutdown). Meant as a `select!` arm alongside a dial/backoff.
+    async fn absorb(&mut self, rx: &mut UnboundedReceiver<Cmd>) {
+        while let Some(c) = rx.recv().await {
+            self.push(c);
+        }
+    }
+
+    /// Everything worth replaying, in arrival order (pool change first).
+    fn drain(&mut self) -> Vec<Cmd> {
+        let mut clips: Vec<(u64, Cmd)> = [self.text.take(), self.image.take(), self.files.take()]
+            .into_iter()
+            .flatten()
+            .collect();
+        clips.sort_by_key(|(n, _)| *n);
+        let mut out: Vec<Cmd> = Vec::new();
+        out.extend(self.pool.take());
+        out.extend(clips.into_iter().map(|(_, c)| c));
+        out.extend(self.ui.drain(..));
+        if self.dropped > 0 {
+            dlog!("engine", "offline stash: replaying {} cmd(s), {} superseded while disconnected", out.len(), self.dropped);
+        }
+        self.n = 0;
+        self.dropped = 0;
+        out
+    }
 }
 
 /// Result of an OFF-LOOP blob network op, sent back to the connection's `select!`
@@ -730,12 +820,38 @@ pub async fn run(
     // ClipEvent (plus its history/emit bookkeeping) here and re-advertise it at
     // the top of the next connection so the peers still learn about the blob.
     let mut pending_uploads: Vec<BlobResult> = Vec::new();
+    // Commands that arrived while disconnected (coalesced) and are replayed at
+    // the head of the next connection's command stream.
+    let mut offline = OfflineStash::default();
+    let mut replay: VecDeque<Cmd> = VecDeque::new();
+    // Stale on-demand ciphertext files from a previous (crashed) run.
+    let _ = std::fs::remove_dir_all(state.data_dir.join("on-demand"));
+
+    // TCP+TLS+hello can otherwise hang for minutes on a black-holed address
+    // (RDP/Wi-Fi change moved the LAN) with no watchdog yet running, and a user
+    // "재연결" click during that time was silently lost.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
     loop {
         dlog!("ws", "connect: dialing {} (attempt #{attempt})", cfg.server_url);
-        match ws::connect(&cfg.server_url, pin, &cfg.device_id, &cfg.device_name, &cfg.token).await {
+        let conn = tokio::select! {
+            r = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                ws::connect(&cfg.server_url, pin, &cfg.device_id, &cfg.device_name, &cfg.token),
+            ) => match r {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("연결 시간 초과 ({}초)", CONNECT_TIMEOUT.as_secs())),
+            },
+            _ = reconnect.notified() => Err(anyhow::anyhow!("사용자가 재연결을 요청함")),
+            _ = offline.absorb(&mut rx) => {
+                dlog!("engine", "run() return: command channel closed while dialing (host shutdown)");
+                return;
+            }
+        };
+        match conn {
             Ok((mut sock, hello)) => {
                 attempt = 0;
+                replay.extend(offline.drain());
                 let threshold = hello.on_demand_threshold;
                 // The server's per-frame WS read limit (idx 17). A text/HTML clip
                 // whose JSON frame exceeds this is rejected by the server's read
@@ -819,6 +935,7 @@ pub async fn run(
                         tokio::select! {
                             _ = tokio::time::sleep(delay) => {}
                             _ = reconnect.notified() => {}
+                            _ = offline.absorb(&mut rx) => { return; }
                         }
                         continue;
                     }
@@ -842,7 +959,8 @@ pub async fn run(
                             }
                         }
                         _ = reconnect.notified() => break 'inner "사용자가 재연결을 요청함".to_string(),
-                        cmd = rx.recv() => match cmd {
+                        // Replayed offline commands first, then the live channel.
+                        cmd = async { match replay.pop_front() { Some(c) => Some(c), None => rx.recv().await } } => match cmd {
                             None => { dlog!("engine", "run() return: command channel closed (host shutdown)"); return; }
                             Some(Cmd::LocalText { text, html }) => {
                                 let sha = sha_hex(text.as_bytes());
@@ -889,7 +1007,7 @@ pub async fn run(
                                 spawn_image_clip(&mut seq, &img, &key, current_targets(&state.targets), &*emit, &http, &cfg, &state.data_dir, &blob_tx, sha);
                             }
                             Some(Cmd::SendFile(p)) => {
-                                if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
+                                if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
                             }
                             Some(Cmd::LocalFiles(files)) => {
                                 for p in files {
@@ -898,7 +1016,7 @@ pub async fn run(
                                         dlog!("send", "LocalFiles entry SKIPPED (echo) path={p}");
                                         continue;
                                     }
-                                    if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
+                                    if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
                                 }
                             }
                             Some(Cmd::SetPool(name)) => {
@@ -1031,6 +1149,10 @@ pub async fn run(
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = reconnect.notified() => {}
+            _ = offline.absorb(&mut rx) => {
+                dlog!("engine", "run() return: command channel closed during backoff (host shutdown)");
+                return;
+            }
         }
     }
 }
@@ -1170,8 +1292,44 @@ fn cache_outbound_image(data_dir: &Path, png: &[u8]) -> Option<String> {
     let path = dir.join(format!("{}.png", sha_hex(png)));
     if !path.exists() {
         std::fs::write(&path, png).ok()?;
+        // This cache had no eviction at all: every screenshot ever copied stayed
+        // on disk (in plaintext) for the life of the install.
+        prune_dir(&dir, CLIP_OUT_MAX_FILES, CLIP_OUT_MAX_BYTES);
     }
     Some(path.to_string_lossy().into_owned())
+}
+
+const CLIP_OUT_MAX_FILES: usize = 200;
+const CLIP_OUT_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Oldest-first (by mtime) eviction until the directory is within both caps.
+fn prune_dir(dir: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if files.len() <= max_files && total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|f| f.0);
+    let mut count = files.len();
+    for (_, len, p) in files {
+        if count <= max_files && total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            count -= 1;
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 /// Prepare an image clip and spawn its blob upload OFF the connection loop. The
@@ -1284,6 +1442,7 @@ async fn send_file_clip(
     http: &reqwest::Client,
     cfg: &Config,
     blob_tx: &UnboundedSender<BlobResult>,
+    data_dir: &Path,
 ) -> bool {
     let p = Path::new(path);
     let meta = match std::fs::metadata(p) {
@@ -1316,9 +1475,21 @@ async fn send_file_clip(
                     Err(e) => { dlog!("send", "on-demand file read FAILED path={path}: {e}"); emit.notify("CopySync", &format!("읽기 실패: {e}")); return true; }
                 };
                 let ct = match e2e::seal(k, &data) { Ok(c) => c, Err(e) => { dlog!("send", "on-demand file E2E seal FAILED: {e}"); emit.error(format!("파일 E2E 암호화 실패 — 전송 안 함: {e}")); return true; } };
+                drop(data);
                 let sha = sha_hex(&ct);
                 let bid = format!("sha256:{sha}");
-                hold_on_demand(on_demand, on_demand_order, bid.clone(), Hold::Sealed(ct));
+                // Same content re-advertised: the existing hold (and its file) is
+                // still valid — re-inserting would drop it and delete that file.
+                if !on_demand.contains_key(&bid) {
+                    let hold = match park_sealed(data_dir, &sha, &ct) {
+                        Some(p) => Hold::SealedFile(p),
+                        None => {
+                            dlog!("send", "on-demand dir unwritable; holding {}B ciphertext in RAM", ct.len());
+                            Hold::Sealed(ct)
+                        }
+                    };
+                    hold_on_demand(on_demand, on_demand_order, bid.clone(), hold);
+                }
                 (bid, sha)
             }
             None => {
@@ -1392,6 +1563,16 @@ async fn send_file_clip(
         });
         true
     }
+}
+
+/// Write on-demand ciphertext to `data_dir/on-demand/<sha>` so the hold does not
+/// pin the whole file in RAM. None if the directory is unwritable.
+fn park_sealed(data_dir: &Path, sha: &str, ct: &[u8]) -> Option<PathBuf> {
+    let dir = data_dir.join("on-demand");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(sha);
+    std::fs::write(&path, ct).ok()?;
+    Some(path)
 }
 
 /// Insert an on-demand hold, keeping the map bounded to a small insertion-ordered
@@ -1540,7 +1721,7 @@ async fn handle_frame(
                     // dropped from on_demand by the loop on a successful Serve.
                     let bytes = match hold {
                         Hold::Sealed(b) => b.clone(),
-                        Hold::Plain(p) => match std::fs::read(p) {
+                        Hold::SealedFile(p) | Hold::Plain(p) => match std::fs::read(p) {
                             Ok(b) => b,
                             Err(e) => { dlog!("blob", "blob_request read FAILED id={}: {e}", br.id); emit.error(format!("요청받은 파일 읽기 실패: {e}")); return; }
                         },
@@ -1811,8 +1992,13 @@ fn add_history(
     name: &str,
 ) -> i64 {
     if let Ok(h) = hist.lock() {
-        h.add(ts, kind, origin, dir, preview, mime, size, blob_id, name).unwrap_or(-1)
+        let id = h.add(ts, kind, origin, dir, preview, mime, size, blob_id, name).unwrap_or(-1);
+        // Bounded history: cheap (indexed) and keeps `search`'s full scan bounded.
+        let _ = h.prune(HISTORY_MAX_ROWS);
+        id
     } else {
         -1
     }
 }
+
+const HISTORY_MAX_ROWS: i64 = 2000;

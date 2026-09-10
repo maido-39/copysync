@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 var (
@@ -35,6 +36,13 @@ func hexOf(id string) string { return strings.TrimPrefix(id, "sha256:") }
 // by the first two hex characters of the digest.
 type FsBlobStore struct {
 	root string
+
+	// usage is the running total of stored bytes, maintained by Put/Delete and
+	// re-synced by every DiskUsage walk, so the PUT handler can enforce the store
+	// cap without walking the directory per request. usageKnown is false until
+	// the first walk.
+	usage      atomic.Int64
+	usageKnown atomic.Bool
 }
 
 // NewFsBlobStore prepares the blob directory (and its temp area).
@@ -117,7 +125,18 @@ func (s *FsBlobStore) Put(id string, r io.Reader, maxBytes int64) (int64, error)
 	if err := os.Rename(tmpName, dst); err != nil {
 		return 0, err
 	}
+	s.usage.Add(n)
 	return n, nil
+}
+
+// ApproxUsage returns the running byte total (a full walk on first use).
+func (s *FsBlobStore) ApproxUsage() int64 {
+	if !s.usageKnown.Load() {
+		if u, err := s.DiskUsage(); err == nil {
+			return u
+		}
+	}
+	return s.usage.Load()
 }
 
 // Open returns a seekable reader for a blob's bytes (caller must Close).
@@ -146,9 +165,14 @@ func (s *FsBlobStore) Delete(id string) error {
 	if !ok {
 		return nil
 	}
+	var size int64
+	if fi, err := os.Stat(p); err == nil {
+		size = fi.Size()
+	}
 	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	s.usage.Add(-size)
 	return nil
 }
 
@@ -172,5 +196,9 @@ func (s *FsBlobStore) DiskUsage() (int64, error) {
 		}
 		return nil
 	})
+	if err == nil {
+		s.usage.Store(total)
+		s.usageKnown.Store(true)
+	}
 	return total, err
 }

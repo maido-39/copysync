@@ -37,6 +37,7 @@ type Server struct {
 	blobStore         *blob.FsBlobStore
 	validateBlobToken func(string) (model.Device, bool)
 	downloadsDir      string
+	kickGC            func() // non-blocking request for an early GC pass (may be nil)
 
 	loginLimiter *ipLimiter
 	pairLimiter  *ipLimiter
@@ -65,6 +66,8 @@ type Config struct {
 	BlobStore         *blob.FsBlobStore
 	ValidateBlobToken func(string) (model.Device, bool)
 	DataDir           string
+	// KickGC asks housekeeping for an early blob-GC pass; it must not block.
+	KickGC func()
 	// Debug enables verbose blob-channel logging (COPYSYNC_DEBUG=1), read once at
 	// startup. Lines are prefixed "blob-debug" so they are greppable.
 	Debug bool
@@ -104,6 +107,7 @@ func New(c Config) *Server {
 		blobStore:         c.BlobStore,
 		validateBlobToken: c.ValidateBlobToken,
 		downloadsDir:      filepath.Join(c.DataDir, "downloads"),
+		kickGC:            c.KickGC,
 		loginLimiter:      newIPLimiter(rate.Every(2*time.Second), 5),
 		pairLimiter:       newIPLimiter(rate.Every(2*time.Second), 5),
 		blobWaiters:       newBlobWaiters(),

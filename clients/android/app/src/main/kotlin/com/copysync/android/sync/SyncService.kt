@@ -16,6 +16,7 @@ import android.os.PowerManager
 import android.util.Base64
 import android.util.Log
 import com.copysync.android.capture.Captured
+import com.copysync.android.capture.ClipCache
 import com.copysync.android.capture.ClipboardCaptureEngine
 import com.copysync.android.data.ClipEntity
 import com.copysync.android.data.HistoryCrypto
@@ -518,7 +519,7 @@ class SyncService : Service() {
                             stashThumb(blobId)
                             val em = EncMeta("aes-256-gcm", kid)
                             if (threshold > 0 && c.size > threshold) {
-                                runCatching { File(File(cacheDir, "clip-src").apply { mkdirs() }, ctSha).writeBytes(ct) }
+                                runCatching { File(ClipCache.srcDir(this), ctSha).writeBytes(ct); ClipCache.pruneSrc(this) }
                                 ws?.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))
                             } else {
                                 DebugLog.v("blob") { "put attempt (e2e ciphertext, ${ct.size} bytes, $blobId)" }
@@ -804,7 +805,8 @@ class SyncService : Service() {
                         val nm = ev.name ?: "image.$ext"
                         if (data != null) {
                             runCatching { // decrypted preview cache (device-only), keyed by blob sha
-                                File(File(cacheDir, "clip-src").apply { mkdirs() }, ev.blobId!!.removePrefix("sha256:")).writeBytes(data!!)
+                                File(ClipCache.srcDir(this), ev.blobId!!.removePrefix("sha256:")).writeBytes(data!!)
+                                ClipCache.pruneSrc(this)
                             }
                             if (!ev.onDemand) {
                                 capture?.applyInboundImage(data!!, nm, settings.sensitiveMark)
@@ -836,7 +838,7 @@ class SyncService : Service() {
                         val nm = ev.name ?: "file"
                         val kind = if (imageMime != null) "image" else "file"
                         if (data != null) {
-                            runCatching { File(File(cacheDir, "clip-src").apply { mkdirs() }, ev.blobId!!.removePrefix("sha256:")).writeBytes(data!!) }
+                            runCatching { File(ClipCache.srcDir(this), ev.blobId!!.removePrefix("sha256:")).writeBytes(data!!); ClipCache.pruneSrc(this) }
                             capture?.applyInboundFile(data!!, nm, settings.sensitiveMark)
                             scheduleAutoClear(sha256Hex(data!!))
                             dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { sha256Hex(data!!) }, kind, ev.blobId!!, nm, data!!.size.toLong(), ev.mime.firstOrNull() ?: "", enc = ev.enc != null))

@@ -88,7 +88,7 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		Platform   model.Platform `json:"platform"`
 		PubKey     string         `json:"pubkey,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid body")
 		return
 	}

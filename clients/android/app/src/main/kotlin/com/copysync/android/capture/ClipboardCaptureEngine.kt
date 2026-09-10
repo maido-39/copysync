@@ -16,7 +16,6 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 private const val DEBOUNCE_MS = 350L
-private const val SRC_CACHE_CAP_BYTES = 512L * 1024 * 1024 // hold up to 512 MiB of on-demand source files
 
 /** A captured clipboard item: plain text, or binary content (image or file). */
 sealed interface Captured {
@@ -164,16 +163,7 @@ class ClipboardCaptureEngine(
     private fun defaultName(mime: String): String =
         "clip." + mime.substringAfter('/').substringBefore(';').ifEmpty { "bin" }
 
-    private fun pruneCache(dir: File) {
-        val files = dir.listFiles()?.filter { it.isFile } ?: return
-        var total = files.sumOf { it.length() }
-        if (total <= SRC_CACHE_CAP_BYTES) return
-        for (f in files.sortedBy { it.lastModified() }) {
-            if (total <= SRC_CACHE_CAP_BYTES) break
-            total -= f.length()
-            f.delete()
-        }
-    }
+    private fun pruneCache(dir: File) = ClipCache.prune(dir, ClipCache.SRC_CAP_BYTES)
 
     /** Write inbound text to the clipboard (echo-suppressed). */
     fun applyInbound(text: String, html: String? = null, sensitive: Boolean = false) {
@@ -230,6 +220,7 @@ class ClipboardCaptureEngine(
         // Defense-in-depth: never write outside the intended directory.
         if (!f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) return@runCatching null
         f.writeBytes(bytes)
+        ClipCache.prune(dir, ClipCache.OUT_CAP_BYTES)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
         ClipData.newUri(context.contentResolver, "CopySync", uri)
     }.getOrNull()

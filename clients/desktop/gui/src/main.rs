@@ -52,6 +52,8 @@ use interprocess::local_socket::Stream;
 // so a user actually sees the failure. See `install_crash_handler`.
 
 /// Resolve the GUI crash/debug log path: `dirs::config_dir()/copysync/logs/gui.log`.
+const LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Falls back to the system temp dir if there's no config dir, so we *always*
 /// have somewhere to write.
 fn gui_log_path() -> std::path::PathBuf {
@@ -66,6 +68,14 @@ fn gui_log_line(msg: &str) {
     let path = gui_log_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
+    }
+    // Size-based rotation (one previous generation). Without it the file grew
+    // forever: every engine reconnect tick and every agent-down retry is a
+    // forced line, and this process runs for weeks.
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= LOG_ROTATE_BYTES {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -1013,6 +1023,10 @@ struct App {
     // one-time post-connect bootstrap (initial history/roster pull)
     bootstrapped: bool,
 
+    /// Failed tray-creation attempts; we stop retrying after a few so a host
+    /// without a tray (no AppIndicator, etc.) doesn't retry + log 5×/s forever.
+    tray_attempts: u8,
+
     /// Window hidden to the tray (`Visible(false)`). eframe keeps calling
     /// `update()` for a hidden window — it only sleeps when MINIMIZED — so we
     /// track this ourselves and skip all layout/painting while hidden.
@@ -1091,6 +1105,7 @@ impl App {
             autostart_on,
             bg: BgImage::from_prefs(&prefs),
             bootstrapped: false,
+            tray_attempts: 0,
             hidden: false,
         };
         // Stash any init warnings so they show up once recording is on / forced.
@@ -1548,10 +1563,14 @@ impl eframe::App for App {
         // Create the tray lazily on the first frame: on Windows the tray needs a
         // running message loop, which only exists once eframe's event loop is up
         // (i.e. inside `update`), not at construction time. Best-effort.
-        if self.tray.is_none() {
+        if self.tray.is_none() && self.tray_attempts < 3 {
+            self.tray_attempts += 1;
             match build_tray() {
                 Ok(tray) => self.tray = Some(tray),
-                Err(e) => self.logline(true, format!("트레이 생성 실패: {e}")),
+                Err(e) => self.logline(
+                    true,
+                    format!("트레이 생성 실패 ({}/3): {e}", self.tray_attempts),
+                ),
             }
         }
 

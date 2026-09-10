@@ -139,6 +139,16 @@ impl History {
         Ok(())
     }
 
+    /// Keep only the newest `keep` rows. The table had no cap, so a device
+    /// syncing for months grew it (and every `search`, which scans it) forever.
+    pub fn prune(&self, keep: i64) -> anyhow::Result<usize> {
+        let n = self.conn.execute(
+            "DELETE FROM clips WHERE id NOT IN (SELECT id FROM clips ORDER BY id DESC LIMIT ?1)",
+            params![keep.max(0)],
+        )?;
+        Ok(n)
+    }
+
     fn query(&self, sql: &str, p: impl rusqlite::Params) -> anyhow::Result<Vec<Entry>> {
         let key = self.key;
         let mut stmt = self.conn.prepare(sql)?;
@@ -177,6 +187,20 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].preview, "hello world");
         assert_eq!(h.search("a.pdf", 10).unwrap().len(), 1); // matches name
+    }
+
+    #[test]
+    fn prune_keeps_newest() {
+        let h = History::open_in_memory().unwrap();
+        for i in 0..10 {
+            h.add(&format!("t{i}"), "text", "dev", "in", &format!("p{i}"), "text/plain", 1, "", "").unwrap();
+        }
+        assert_eq!(h.prune(3).unwrap(), 7);
+        let left = h.recent(100).unwrap();
+        assert_eq!(left.len(), 3);
+        assert_eq!(left[0].preview, "p9");
+        assert_eq!(left[2].preview, "p7");
+        assert_eq!(h.prune(3).unwrap(), 0);
     }
 
     #[test]

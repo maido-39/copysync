@@ -134,6 +134,24 @@ func (s *Server) handleBlobPut(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "too_large", "blob exceeds cap")
 		return
 	}
+	// Total-store cap. The LRU GC only runs every 10 minutes, so between passes
+	// any paired device could fill the disk. Crossing the cap kicks an immediate
+	// GC pass (non-blocking) and is still accepted — running AT the cap is the
+	// normal LRU steady state — but a hard ceiling one max-blob above it is
+	// refused so the overshoot stays bounded.
+	if cap := settings.BlobStoreCapBytes; cap > 0 {
+		projected := s.blobStore.ApproxUsage() + max(r.ContentLength, 0)
+		if projected > cap {
+			if s.kickGC != nil {
+				s.kickGC()
+			}
+			if projected > cap+settings.BlobMaxBytes {
+				s.dbgBlob("blob_put-denied", "device", dev.ID, "id", id, "reason", "store at hard ceiling", "usage", projected, "cap", cap)
+				writeJSONError(w, http.StatusInsufficientStorage, "store_full", "blob store is full; retry shortly")
+				return
+			}
+		}
+	}
 	size, err := s.blobStore.Put(id, r.Body, settings.BlobMaxBytes)
 	if err != nil {
 		switch {

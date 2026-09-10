@@ -3,7 +3,6 @@ package httpapi
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -22,7 +21,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid body")
 		return
 	}
@@ -71,7 +70,7 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		Current string `json:"current"`
 		New     string `json:"new"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid body")
 		return
 	}
@@ -141,7 +140,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "internal", "could not read settings")
 		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&rs); err != nil {
+	if err := decodeJSON(w, r, &rs); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid body")
 		return
 	}
@@ -170,7 +169,7 @@ func (s *Server) handleBroadcast(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Text string `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Text == "" {
+	if err := decodeJSON(w, r, &req); err != nil || req.Text == "" {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "text is required")
 		return
 	}

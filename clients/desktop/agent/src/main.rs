@@ -101,6 +101,12 @@ fn dlog(msg: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    // Size-based rotation, one previous generation (the daemon runs for weeks).
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= 2 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
