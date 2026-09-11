@@ -14,9 +14,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/syaro/copysync/internal/model"
 	"github.com/syaro/copysync/internal/privacy"
 	"github.com/syaro/copysync/internal/protocol"
@@ -325,27 +327,42 @@ func cmdRun(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	conn, _, err := cl.connect(ctx)
+	// The first connect is synchronous so a bad config / dead server fails the
+	// command outright; after that the receive loop reconnects on its own.
+	first, _, err := cl.connect(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.CloseNow()
 
 	cb := detectClipboard()
 	targets := parseTargets(*targetsArg)
 	fmt.Printf("syncing clipboard with %q using the %s backend. Ctrl-C to stop.\n", cfg.ServerName, cb.Name())
 
-	// Incoming: write text clips to the clipboard; save file clips.
-	go func() {
+	// The live connection, swapped by the reconnect loop; the clipboard watcher
+	// sends on whatever is current (nil = disconnected → the clip is dropped
+	// with a message rather than spamming "send failed" on a dead socket).
+	var connMu sync.Mutex
+	conn := first
+	current := func() *websocket.Conn {
+		connMu.Lock()
+		defer connMu.Unlock()
+		return conn
+	}
+	setConn := func(c *websocket.Conn) {
+		connMu.Lock()
+		conn = c
+		connMu.Unlock()
+	}
+
+	// receive drains one connection until it fails.
+	receive := func(c *websocket.Conn) {
 		for {
-			env, err := readMsg(ctx, conn)
+			env, err := readMsg(ctx, c)
 			if err != nil {
 				return
 			}
-			if env.T != protocol.TypeClip {
-				continue
-			}
-			if env.T == protocol.TypeTokenRotate {
+			switch env.T {
+			case protocol.TypeTokenRotate:
 				// Same as `watch`: persist the re-issued token or the server keeps
 				// re-rotating on every start (no lockout, but the rotation never
 				// completes).
@@ -357,32 +374,70 @@ func cmdRun(args []string) error {
 						fmt.Fprintf(os.Stderr, "! token rotated but save failed: %v\n", err)
 					}
 				}
-				continue
-			}
-			if env.T != protocol.TypeClip {
-				continue
-			}
-			var ev model.ClipEvent
-			if env.Decode(&ev) != nil {
-				continue
-			}
-			if ev.InlineText != "" {
-				// Write the PLAINTEXT. With E2E on, InlineText is base64 ciphertext
-				// and Sha256 is the ciphertext hash — writing that verbatim put
-				// garbage on the clipboard, and the watcher (which hashes what it
-				// reads) did not recognise it as our own write, so it re-sent it:
-				// two `run` instances ping-ponged, re-encrypting each round.
-				text, ok := ev.InlineText, true
-				if ev.Enc != nil {
-					text, ok = cl.decryptText(ev)
+			case protocol.TypeClip:
+				var ev model.ClipEvent
+				if env.Decode(&ev) != nil {
+					continue
 				}
-				if ok {
-					sum := sha256.Sum256([]byte(text))
-					cl.echo.markWritten(hex.EncodeToString(sum[:]))
-					_ = cb.Write(text)
+				if ev.InlineText != "" {
+					// Write the PLAINTEXT. With E2E on, InlineText is base64 ciphertext
+					// and Sha256 is the ciphertext hash — writing that verbatim put
+					// garbage on the clipboard, and the watcher (which hashes what it
+					// reads) did not recognise it as our own write, so it re-sent it:
+					// two `run` instances ping-ponged, re-encrypting each round.
+					text, ok := ev.InlineText, true
+					if ev.Enc != nil {
+						text, ok = cl.decryptText(ev)
+					}
+					if ok {
+						sum := sha256.Sum256([]byte(text))
+						cl.echo.markWritten(hex.EncodeToString(sum[:]))
+						_ = cb.Write(text)
+					}
 				}
+				fmt.Println(cl.handleIncoming(ev, *saveDir))
 			}
-			fmt.Println(cl.handleIncoming(ev, *saveDir))
+		}
+	}
+
+	// Incoming + reconnect: the loop used to end silently on the first read
+	// error, leaving the watcher printing "send failed" forever on a dead socket.
+	go func() {
+		c := first
+		backoff := time.Second
+		for {
+			receive(c)
+			_ = c.CloseNow()
+			setConn(nil)
+			if ctx.Err() != nil {
+				return
+			}
+			fmt.Fprintln(os.Stderr, "· connection lost — reconnecting")
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				nc, _, err := cl.connect(ctx)
+				if err == nil {
+					c = nc
+					backoff = time.Second
+					setConn(c)
+					fmt.Println("· reconnected")
+					break
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				fmt.Fprintf(os.Stderr, "! reconnect failed: %v (retry in %s)\n", err, backoff)
+				backoff = min(backoff*2, 30*time.Second)
+			}
+		}
+	}()
+	defer func() {
+		if c := current(); c != nil {
+			_ = c.CloseNow()
 		}
 	}()
 
@@ -409,7 +464,12 @@ func cmdRun(args []string) error {
 				return
 			}
 		}
-		if _, err := cl.sendText(ctx, conn, text, targets); err != nil {
+		c := current()
+		if c == nil {
+			fmt.Fprintln(os.Stderr, "not connected — clip not sent (will resume after reconnect)")
+			return
+		}
+		if _, err := cl.sendText(ctx, c, text, targets); err != nil {
 			fmt.Fprintln(os.Stderr, "send failed:", err)
 			return
 		}
