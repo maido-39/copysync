@@ -58,6 +58,7 @@ func (h *Hub) Register(c *Client) {
 	// (Frame.Sent → AckQueueItems). The old drain-first design deleted the bucket
 	// before anything was sent, so a write failure on a flaky link lost every
 	// item that was in flight.
+	h.flushWrites() // an Enqueue still in the write worker must be visible to the peek
 	drained := h.peekQueue(id, 0, registerBatch)
 
 	var enqueued int
@@ -110,6 +111,7 @@ func (h *Hub) peekQueue(id model.DeviceID, after uint64, limit int) []queuedFram
 func (h *Hub) feedQueue(c *Client, after uint64) {
 	id := c.Device.ID
 	for page := 0; page < 64; page++ {
+		h.flushWrites()
 		frames := h.peekQueue(id, after, registerBatch)
 		if len(frames) == 0 {
 			return
@@ -125,8 +127,13 @@ func (h *Hub) feedQueue(c *Client, after uint64) {
 	}
 }
 
+// enqueue persists a clip for an offline device — off the Run goroutine, in
+// order with every other store write (so FIFO delivery order is preserved).
 func (h *Hub) enqueue(id model.DeviceID, ev model.ClipEvent, depth int) {
-	if _, err := h.store.Enqueue(id, model.QueueItem{Event: ev, EnqueuedAt: h.now()}, depth); err != nil {
-		h.log.Warn("enqueue failed", "device", id, "err", err)
-	}
+	item := model.QueueItem{Event: ev, EnqueuedAt: h.now()}
+	h.async(func() {
+		if _, err := h.store.Enqueue(id, item, depth); err != nil {
+			h.log.Warn("enqueue failed", "device", id, "err", err)
+		}
+	})
 }

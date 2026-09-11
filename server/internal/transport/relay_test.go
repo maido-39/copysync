@@ -214,9 +214,23 @@ func TestOfflineQueueDrain(t *testing.T) {
 	if ack.Status != protocol.AckQueued {
 		t.Fatalf("ack status = %q, want queued (queuedFor=%v)", ack.Status, ack.QueuedFor)
 	}
-	if n, _ := st.QueueLen(idC); n != 1 {
-		t.Fatalf("queue len for C = %d, want 1", n)
+	// The hub persists the queue item on its write worker, so the ack can
+	// precede the bbolt write by a moment — poll.
+	pollUntil := func(want int, what string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			n, _ := st.QueueLen(idC)
+			if n == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: queue len for C = %d, want %d", what, n, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
+	pollUntil(1, "after queued ack")
 
 	// C connects and drains its queue.
 	cc := dialWS(t, ts)
@@ -228,17 +242,7 @@ func TestOfflineQueueDrain(t *testing.T) {
 	}
 	// The item is acknowledged (deleted) by the write pump right AFTER the frame
 	// hits the socket, so it races with our read above — poll briefly.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		n, _ := st.QueueLen(idC)
-		if n == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("queue len after delivery = %d, want 0", n)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pollUntil(0, "after delivery")
 }
 
 func TestTargetedRoutingSkipsOthers(t *testing.T) {

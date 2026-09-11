@@ -38,7 +38,10 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 		return RouteResult{Status: protocol.AckRejected, Message: RejectE2ERequired}
 	}
 	h.publishMonitor(ev, settings.E2EEnabled)
-	_ = h.store.RecordActivity(h.now(), ev.Size)
+	{
+		now, size := h.now(), ev.Size
+		h.async(func() { _ = h.store.RecordActivity(now, size) })
+	}
 	targets := h.resolveTargets(ev)
 	// Authorize the blob channel against this clip: record the recipient set
 	// (origin ∪ targets) so a later GET /blob/<id> is only served to a device the
@@ -77,8 +80,13 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 			// after the origin disconnects (its in-memory ACL is pruned on unregister).
 			// One bbolt write per blob-clip; blob clips are infrequent. The persisted
 			// copy is reclaimed with the record when the blob is GC'd (DeleteBlobEntry).
-			if err := h.store.SetBlobACL(ev.BlobID, ev.OriginDevice, allowedList); err != nil {
-				h.log.Warn("persist blob ACL failed", "blob", ev.BlobID, "err", err)
+			{
+				id, origin := ev.BlobID, ev.OriginDevice
+				h.async(func() {
+					if err := h.store.SetBlobACL(id, origin, allowedList); err != nil {
+						h.log.Warn("persist blob ACL failed", "blob", id, "err", err)
+					}
+				})
 			}
 			// Remember who holds an on-demand blob so a later GET can pull it from them.
 			if ev.OnDemand {
@@ -112,7 +120,7 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 			// The transport's later Unregister sees a stale entry and skips the
 			// presence broadcast, so announce offline here — otherwise every
 			// roster showed this device online until its next reconnect.
-			_ = h.store.UpdateLastSeen(dev.ID, h.now())
+			h.touchLastSeen(dev.ID)
 			h.broadcastPresence(c.Device, false, "")
 		}
 		h.enqueue(dev.ID, ev, settings.QueueDepthPerDevice)
@@ -139,12 +147,11 @@ func (h *Hub) resolveTargets(ev model.ClipEvent) []model.Device {
 	if ev.Targets.Broadcast {
 		// Admin server broadcast: reach every device across ALL pools (unlike All,
 		// which is pool-scoped via the origin's pool).
-		devs, _ := h.store.ListDevices()
-		return devs
+		return h.devices()
 	}
 	if ev.Targets.All {
 		// "all" routes to every device in the origin's share pool.
-		devs, _ := h.store.ListDevices()
+		devs := h.devices()
 		pool := h.poolOf(ev.OriginDevice)
 		out := make([]model.Device, 0, len(devs))
 		for _, d := range devs {
@@ -156,7 +163,7 @@ func (h *Hub) resolveTargets(ev model.ClipEvent) []model.Device {
 	}
 	out := make([]model.Device, 0, len(ev.Targets.Devices))
 	for _, id := range ev.Targets.Devices {
-		if d, found, _ := h.store.GetDevice(id); found {
+		if d, found := h.device(id); found {
 			out = append(out, d)
 		}
 	}
@@ -172,7 +179,7 @@ func poolName(p string) string {
 }
 
 func (h *Hub) poolOf(id model.DeviceID) string {
-	if d, found, _ := h.store.GetDevice(id); found {
+	if d, found := h.device(id); found {
 		return poolName(d.Pool)
 	}
 	return "default"
@@ -194,10 +201,8 @@ func (h *Hub) availablePools(settings config.RuntimeSettings) []string {
 	for _, p := range settings.Pools {
 		add(p)
 	}
-	if devs, err := h.store.ListDevices(); err == nil {
-		for _, d := range devs {
-			add(d.Pool)
-		}
+	for _, d := range h.devices() {
+		add(d.Pool)
 	}
 	return out
 }

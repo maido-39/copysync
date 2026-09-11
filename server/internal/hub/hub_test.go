@@ -116,6 +116,12 @@ func (f *fakeStore) AckQueueItems(id model.DeviceID, keys []uint64) error {
 	return nil
 }
 
+func (f *fakeStore) acl(id model.BlobID) []model.DeviceID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]model.DeviceID(nil), f.acls[id]...)
+}
+
 func (f *fakeStore) queueLen(id model.DeviceID) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -282,9 +288,8 @@ func TestExplicitTargetsAndOfflineQueue(t *testing.T) {
 		t.Fatalf("res = %+v, want queued for B", res)
 	}
 	hs.expectNone(cc, protocol.TypeClip)
-	if n := hs.st.queueLen(b.ID); n != 1 {
-		t.Fatalf("B queue len = %d, want 1", n)
-	}
+	// Enqueue is applied by the hub's write worker, off the Run goroutine.
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 1 }, "clip persisted for B")
 
 	// B connects: hello_ok, then the queued clip; the write pump's Sent hook
 	// acknowledges it, so the store is empty afterwards.
@@ -303,9 +308,7 @@ func TestQueueLargerThanInitialBatchIsFullyFed(t *testing.T) {
 	for i := 0; i < n; i++ {
 		hs.h.Route(textClip(fmt.Sprintf("q%03d", i), a.ID, fmt.Sprintf("m%d", i), model.Targets{All: true}))
 	}
-	if got := hs.st.queueLen(b.ID); got != n {
-		t.Fatalf("queued %d, want %d", got, n)
-	}
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == n }, "all clips persisted for B")
 	cb := hs.connect(b, 64)
 	for i := 0; i < n; i++ {
 		got := decodeClip(t, hs.recv(cb, protocol.TypeClip))
@@ -322,6 +325,7 @@ func TestUnackedItemsSurviveForNextConnection(t *testing.T) {
 	hs.connect(a, 8)
 	hs.h.Route(textClip("t1", a.ID, "x", model.Targets{All: true}))
 	hs.h.Route(textClip("t2", a.ID, "y", model.Targets{All: true}))
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 2 }, "both clips persisted")
 
 	// B connects but its write pump "dies" before writing anything: nothing is
 	// acked, so both items must still be in the store for the next connection.
@@ -375,9 +379,7 @@ func TestSlowClientIsEvictedAndAnnouncedOffline(t *testing.T) {
 		t.Fatal("slow client was not evicted")
 	}
 	// The queue holds the clip B could not take, and A learns B is offline.
-	if n := hs.st.queueLen(b.ID); n != 1 {
-		t.Fatalf("B queue = %d, want 1", n)
-	}
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 1 }, "undelivered clip persisted for B")
 	hs.recvPresence(ca, b.ID, false)
 }
 
@@ -431,9 +433,8 @@ func TestBlobACLFollowsRouting(t *testing.T) {
 	if !hs.h.AuthorizedForBlob(id, a.ID, hub.BlobSupply) || hs.h.AuthorizedForBlob(id, b.ID, hub.BlobSupply) {
 		t.Fatal("only the on-demand origin may supply the blob")
 	}
-	if got := hs.st.acls[id]; len(got) != 2 {
-		t.Fatalf("persisted ACL = %v, want origin+target", got)
-	}
+	// Persisted by the write worker, off the Run goroutine.
+	waitFor(t, func() bool { return len(hs.st.acl(id)) == 2 }, "ACL (origin+target) persisted")
 	// A forged clip from C referencing A's blob must not take over the ACL
 	// while A is online.
 	forged := ev

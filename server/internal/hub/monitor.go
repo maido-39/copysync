@@ -92,8 +92,10 @@ func (h *Hub) publishMonitor(ev model.ClipEvent, e2eEnforced bool) {
 	h.monMu.Unlock()
 }
 
+// deviceName resolves a display name through the registry cache (Run goroutine
+// only — publishMonitor is called from handleRoute).
 func (h *Hub) deviceName(id model.DeviceID) string {
-	if d, found, _ := h.store.GetDevice(id); found && d.Name != "" {
+	if d, found := h.device(id); found && d.Name != "" {
 		return d.Name
 	}
 	return string(id)

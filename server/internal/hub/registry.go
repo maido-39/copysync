@@ -2,6 +2,7 @@ package hub
 
 import (
 	"strings"
+	"time"
 
 	"github.com/syaro/copysync/internal/model"
 	"github.com/syaro/copysync/internal/protocol"
@@ -23,7 +24,10 @@ func (h *Hub) handleRegister(r registerReq) {
 		old.Close("replaced by a newer connection")
 		delete(h.clients, id)
 	}
-	_ = h.store.UpdateLastSeen(id, h.now())
+	// A connecting device may have just been paired (a store write the hub did
+	// not see): reload the registry cache before building its roster.
+	h.devDirty = true
+	h.touchLastSeen(id)
 
 	// Insert into the registry first so the client's own HelloOK roster shows it
 	// online (preserving prior behavior). Ordering with any live clip is still safe
@@ -75,7 +79,7 @@ func (h *Hub) handleUnregister(c *Client) {
 	id := c.Device.ID
 	if cur, ok := h.clients[id]; ok && cur == c {
 		delete(h.clients, id)
-		_ = h.store.UpdateLastSeen(id, h.now())
+		h.touchLastSeen(id)
 		// Prune on-demand blob holdings owned by this device: once it is offline,
 		// nobody can pull those blobs from it, so the entries are dead weight.
 		// (Previously this map was never cleaned up and grew unbounded.)
@@ -97,6 +101,7 @@ func (h *Hub) handleEvict(id model.DeviceID) {
 	}
 	c.Close("device deleted")
 	delete(h.clients, id)
+	h.devDirty = true // the admin deleted/revoked it in the store
 	// Drop any on-demand blob holdings owned by this device; nobody can pull them
 	// from a connection that is being torn down.
 	pruned := h.pruneOnDemand(id)
@@ -121,15 +126,19 @@ func (h *Hub) handleSetPool(id model.DeviceID, pool string) {
 		h.log.Warn("rejected set_pool", "device", id, "len", len(pool))
 		return
 	}
-	dev, found, err := h.store.GetDevice(id)
-	if err != nil || !found || poolName(dev.Pool) == pool {
+	dev, found := h.device(id)
+	if !found || poolName(dev.Pool) == pool {
 		return
 	}
 	dev.Pool = pool
-	if err := h.store.PutDevice(dev); err != nil {
-		h.log.Warn("set pool failed", "device", id, "err", err)
-		return
-	}
+	// Update the cache now (routing must see the new pool immediately) and
+	// persist off the Run goroutine.
+	h.cacheDevice(dev)
+	h.async(func() {
+		if err := h.store.PutDevice(dev); err != nil {
+			h.log.Warn("set pool failed", "device", id, "err", err)
+		}
+	})
 	if c, ok := h.clients[id]; ok {
 		c.Device.Pool = pool
 	}
@@ -137,8 +146,63 @@ func (h *Hub) handleSetPool(id model.DeviceID, pool string) {
 	h.broadcastPresence(dev, true, "")
 }
 
+// touchLastSeen records a connect/disconnect timestamp off the Run goroutine.
+func (h *Hub) touchLastSeen(id model.DeviceID) {
+	now := h.now()
+	h.async(func() { _ = h.store.UpdateLastSeen(id, now) })
+}
+
+// deviceCacheTTL bounds how stale the registry cache may be for changes the hub
+// does not see itself (an admin editing a device's pool via HTTP).
+const deviceCacheTTL = time.Second
+
+// devices returns the device registry from a short-lived cache. Run goroutine
+// only. The list changes on pairing (followed by that device registering →
+// devDirty), deletion (Evict → devDirty), set_pool (updated in place) and
+// admin edits (covered by the TTL).
+func (h *Hub) devices() []model.Device {
+	if !h.devDirty && h.devCache != nil && h.now().Sub(h.devCacheAt) < deviceCacheTTL {
+		return h.devCache
+	}
+	devs, err := h.store.ListDevices()
+	if err != nil {
+		if h.log != nil {
+			h.log.Warn("list devices failed; using cached registry", "err", err)
+		}
+		return h.devCache
+	}
+	h.devCache = devs
+	h.devByID = make(map[model.DeviceID]model.Device, len(devs))
+	for _, d := range devs {
+		h.devByID[d.ID] = d
+	}
+	h.devCacheAt = h.now()
+	h.devDirty = false
+	return devs
+}
+
+// device looks one device up through the cache. Run goroutine only.
+func (h *Hub) device(id model.DeviceID) (model.Device, bool) {
+	h.devices()
+	d, ok := h.devByID[id]
+	return d, ok
+}
+
+// cacheDevice updates one entry in place (after a write the hub made itself).
+func (h *Hub) cacheDevice(d model.Device) {
+	h.devices()
+	h.devByID[d.ID] = d
+	for i := range h.devCache {
+		if h.devCache[i].ID == d.ID {
+			h.devCache[i] = d
+			return
+		}
+	}
+	h.devCache = append(h.devCache, d)
+}
+
 func (h *Hub) snapshot() []protocol.DeviceInfo {
-	devs, _ := h.store.ListDevices()
+	devs := h.devices()
 	out := make([]protocol.DeviceInfo, 0, len(devs))
 	for _, d := range devs {
 		_, online := h.clients[d.ID]

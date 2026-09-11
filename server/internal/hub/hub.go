@@ -115,6 +115,23 @@ type Hub struct {
 	monSubs   map[int]chan MonitorEvent // admin live-monitor subscribers
 	monSeq    int
 	monRecent []MonitorEvent // recent events replayed to a new subscriber
+
+	// Store WRITES from the Run goroutine (last-seen, activity, offline-queue
+	// enqueue, blob ACL) go through this in-order worker instead of running
+	// inline: every one is an fsync'd bbolt transaction, and inline they
+	// serialized every connected client behind disk latency — a clip with N
+	// offline targets stalled the whole server for N+1 fsyncs, long enough on a
+	// NAS-backed data dir for readPump to miss pongs and the watchdog to reap a
+	// HEALTHY connection. writesDone is closed once the worker has drained.
+	writes     chan func()
+	writesDone chan struct{}
+
+	// Device registry cache (Run goroutine only): the list was re-read from bbolt
+	// on every route / register / roster. See devices().
+	devCache   []model.Device
+	devByID    map[model.DeviceID]model.Device
+	devCacheAt time.Time
+	devDirty   bool
 }
 
 // New creates a hub.
@@ -140,6 +157,9 @@ func New(store Store, log *slog.Logger, now Clock, serverID, serverName string) 
 		onDemand:   make(map[model.BlobID]model.DeviceID),
 		blobACL:    make(map[model.BlobID]blobACL),
 		monSubs:    make(map[int]chan MonitorEvent),
+		writes:     make(chan func(), 4096),
+		writesDone: make(chan struct{}),
+		devDirty:   true,
 	}
 	// Prime the settings snapshot from the store so the very first route/register
 	// has a value; on error we fall back to defaults rather than a nil pointer.
@@ -184,11 +204,72 @@ func (h *Hub) dbg(event string, args ...any) {
 	h.log.Info("ws-debug "+event, args...)
 }
 
-// Run is the hub's event loop; it returns when ctx is cancelled.
+// async schedules a store write on the in-order write worker so the Run
+// goroutine never waits on an fsync. If the worker is saturated the caller
+// blocks (back-pressure preserves ordering — running the write inline would let
+// it overtake earlier ones); once the worker has stopped (shutdown) the write
+// runs inline so nothing is lost.
+func (h *Hub) async(fn func()) {
+	select {
+	case h.writes <- fn:
+	case <-h.writesDone:
+		fn()
+	}
+}
+
+// flushWrites blocks until every write scheduled before it has been applied.
+// The offline-queue reader (Register / feedQueue, on the transport goroutine)
+// calls this before peeking so an Enqueue still sitting in the worker's buffer
+// cannot be missed and left unread until the next reconnect.
+func (h *Hub) flushWrites() {
+	done := make(chan struct{})
+	select {
+	case h.writes <- func() { close(done) }:
+	case <-h.writesDone:
+		return
+	}
+	select {
+	case <-done:
+	case <-h.writesDone:
+	}
+}
+
+// writeLoop is the write worker. On shutdown it drains what is buffered (a
+// queued offline clip must survive a restart), then closes writesDone so late
+// callers fall back to inline writes, then drains once more for anything that
+// slipped in between.
+func (h *Hub) writeLoop(ctx context.Context) {
+	drain := func() {
+		for {
+			select {
+			case fn := <-h.writes:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	for {
+		select {
+		case fn := <-h.writes:
+			fn()
+		case <-ctx.Done():
+			drain()
+			close(h.writesDone)
+			drain()
+			return
+		}
+	}
+}
+
+// Run is the hub's event loop; it returns when ctx is cancelled and the write
+// worker has drained.
 func (h *Hub) Run(ctx context.Context) {
+	go h.writeLoop(ctx)
 	for {
 		select {
 		case <-ctx.Done():
+			<-h.writesDone
 			return
 		case r := <-h.register:
 			h.handleRegister(r)
