@@ -1199,7 +1199,8 @@ impl App {
             }
         };
         // Unregister the old one first; ignore errors (it may not be live).
-        if let Some(old) = self.hotkey_current.take() {
+        let old = self.hotkey_current.take();
+        if let Some(old) = old {
             let _ = mgr.unregister(old);
         }
         match mgr.register(hk) {
@@ -1210,7 +1211,14 @@ impl App {
                 self.logline(true, format!("단축키 변경: {}", self.hotkey_input));
             }
             Err(e) => {
-                self.logline(true, format!("단축키 등록 실패: {e}"));
+                // Roll back: the old binding was already unregistered above, so
+                // without this a failed change left NO hotkey at all.
+                if let Some(old) = old {
+                    if mgr.register(old).is_ok() {
+                        self.hotkey_current = Some(old);
+                    }
+                }
+                self.logline(true, format!("단축키 등록 실패 ({spec}): {e} — 이전 단축키 유지"));
             }
         }
     }
@@ -2833,6 +2841,56 @@ fn app_icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()
 }
 
+/// Hold a per-user local socket for the life of the process as the
+/// single-instance lock. `false` means another GUI already holds it. A socket
+/// FILE left by a crashed instance (Unix) is reclaimed when nothing answers on it.
+fn claim_single_instance() -> bool {
+    use interprocess::local_socket::{ListenerOptions, Stream as SyncStream};
+    #[cfg(windows)]
+    let name = {
+        let who = std::env::var("USERNAME").unwrap_or_else(|_| "default".into());
+        match format!("copysync-gui-{who}").to_ns_name::<interprocess::local_socket::GenericNamespaced>() {
+            Ok(n) => n,
+            Err(_) => return true, // can't build a name: don't block launching
+        }
+    };
+    #[cfg(not(windows))]
+    let name = {
+        if copysync_ipc::prepare_socket_dir().is_err() {
+            return true;
+        }
+        match copysync_ipc::socket_dir()
+            .join("gui.lock")
+            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+        {
+            Ok(n) => n,
+            Err(_) => return true,
+        }
+    };
+    let bind = || ListenerOptions::new().name(name.clone()).create_sync();
+    let listener = match bind() {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if SyncStream::connect(name.clone()).is_ok() {
+                return false; // a live GUI answered
+            }
+            #[cfg(not(windows))]
+            let _ = std::fs::remove_file(copysync_ipc::socket_dir().join("gui.lock"));
+            match bind() {
+                Ok(l) => l,
+                Err(_) => return false,
+            }
+        }
+        Err(e) => {
+            gui_log_line(&format!("단일 인스턴스 잠금 실패 ({e}); 계속 실행"));
+            return true;
+        }
+    };
+    // Keep the listener (and thus the name) alive until the process exits.
+    std::mem::forget(listener);
+    true
+}
+
 fn main() -> eframe::Result<()> {
     // FIRST thing: install the panic hook so even a crash during option/window
     // construction is written to gui.log (+ a MessageBox on Windows). Under
@@ -2840,6 +2898,14 @@ fn main() -> eframe::Result<()> {
     // only way a silent launch failure becomes visible/analyzable.
     install_crash_handler();
     gui_log_line("GUI 프로세스 시작");
+
+    // Single instance: a second copysync-gui registered a second tray icon and
+    // lost the fight for the global hotkey ("단축키 등록 실패" in its log).
+    if !claim_single_instance() {
+        gui_log_line("이미 실행 중인 CopySync GUI가 있어 종료합니다");
+        message_box("CopySync", "CopySync가 이미 실행 중입니다. 트레이 아이콘에서 열어 주세요.");
+        return Ok(());
+    }
 
     // If a bundled Mesa software-GL (opengl32.dll + libgallium_wgl.dll) sits next
     // to the exe — the "softgl" build for GPU-less machines (RDP / no driver) —

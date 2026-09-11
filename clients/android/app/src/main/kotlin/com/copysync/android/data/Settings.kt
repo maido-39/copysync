@@ -69,6 +69,12 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_NEEDS_REPAIR, false)
         set(v) = prefs.edit().putBoolean(KEY_NEEDS_REPAIR, v).apply()
 
+    /** The share pool the user last chose. Re-applied after every hello_ok so a
+     *  change made while offline is not silently reverted to the server's copy. */
+    var pool: String?
+        get() = prefs.getString(KEY_POOL, null)
+        set(v) = prefs.edit().putString(KEY_POOL, v).apply()
+
     // ---- theme / appearance ----
     var themeMode: String
         get() = prefs.getString(KEY_THEME, "system") ?: "system"
@@ -115,6 +121,7 @@ class Settings(context: Context) {
         const val KEY_VERBOSE = "verboseDebug"
         const val KEY_BATT_ASKED = "batteryOptAsked"
         const val KEY_NEEDS_REPAIR = "needsRepair"
+        const val KEY_POOL = "pool"
         const val KEY_THEME = "themeMode"
         const val KEY_BG = "bgImagePath"
         const val KEY_BRIGHT = "bgBrightness"

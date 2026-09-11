@@ -87,7 +87,31 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.core.content.FileProvider
 import java.io.File
+
+/**
+ * Share a (possibly multi-MB) log as a FILE via the FileProvider. Passing it as
+ * EXTRA_TEXT crashed with TransactionTooLargeException past the ~1 MB Binder
+ * limit — exactly when a user with verbose logging tried to send a report.
+ */
+private fun shareLogText(ctx: android.content.Context, body: String, subject: String, fileName: String) {
+    runCatching {
+        val dir = File(ctx.cacheDir, "share").apply { mkdirs() }
+        val f = File(dir, fileName)
+        f.writeText(body)
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(
+            Intent.createChooser(send, subject).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION),
+        )
+    }.onFailure { android.widget.Toast.makeText(ctx, "로그 공유 실패: ${it.message}", android.widget.Toast.LENGTH_LONG).show() }
+}
 
 @Composable
 fun AppRoot() {
@@ -418,12 +442,14 @@ private fun HistoryTab() {
     // History text/name are encrypted at rest — decrypt the recent window in
     // memory and filter there (LIKE can't search ciphertext columns).
     val raw by remember { dao.recent() }.collectAsState(initial = emptyList())
-    val history = remember(raw, query) {
-        val rows = raw.map {
-            it.copy(text = HistoryCrypto.open(ctx, it.text), name = HistoryCrypto.open(ctx, it.name))
-        }
-        if (query.isBlank()) rows
-        else rows.filter { it.text.contains(query, true) || it.name.contains(query, true) }
+    // Decrypt once per DB emission (300 rows × 2 AES-GCM), NOT once per search
+    // keystroke — the filter alone is keyed on the query.
+    val decrypted = remember(raw) {
+        raw.map { it.copy(text = HistoryCrypto.open(ctx, it.text), name = HistoryCrypto.open(ctx, it.name)) }
+    }
+    val history = remember(decrypted, query) {
+        if (query.isBlank()) decrypted
+        else decrypted.filter { it.text.contains(query, true) || it.name.contains(query, true) }
     }
 
     Column(Modifier.fillMaxSize().padding(12.dp)) {
@@ -679,25 +705,12 @@ private fun DebugTab() {
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(enabled = dbgLines.isNotEmpty(), onClick = {
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, dbgLines.joinToString("\n"))
-                        }
-                        ctx.startActivity(
-                            Intent.createChooser(send, "CopySync 로그 공유").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
+                        shareLogText(ctx, dbgLines.joinToString("\n"), "CopySync 로그", "copysync-log.txt")
                     }) { Text("로그 공유") }
                     OutlinedButton(onClick = {
                         // Export/share the persisted rotating file (survives crash/kill).
                         val body = DebugLog.fileContents().ifEmpty { dbgLines.joinToString("\n") }
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "CopySync 상세 로그")
-                            putExtra(Intent.EXTRA_TEXT, body)
-                        }
-                        ctx.startActivity(
-                            Intent.createChooser(send, "CopySync 로그 내보내기").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
+                        shareLogText(ctx, body, "CopySync 상세 로그", "copysync-log-full.txt")
                     }) { Text("로그 내보내기") }
                     OutlinedButton(onClick = { DebugLog.clear() }) { Text("지우기") }
                 }

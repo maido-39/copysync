@@ -393,9 +393,17 @@ class SyncService : Service() {
         }
         if (intent?.action == ACTION_SET_POOL) {
             intent.getStringExtra(EXTRA_POOL)?.let { p ->
-                ws?.setPool(p)
+                settings.pool = p
                 SyncState.currentPool.value = p
-                DebugLog.i("pool -> $p")
+                if (ws?.setPool(p) == true) {
+                    DebugLog.i("pool -> $p")
+                } else {
+                    // Offline: the UI already shows the new pool; it is re-sent on
+                    // the next hello_ok (before, it was silently lost and the UI
+                    // snapped back to the server's value on reconnect).
+                    DebugLog.i("pool -> $p (offline; applied after reconnect)")
+                    SyncState.lastEvent.value = "풀 '$p'은(는) 재연결 후 적용됩니다"
+                }
                 refreshNotification()
             }
         }
@@ -805,7 +813,14 @@ class SyncService : Service() {
                 }
                 SyncState.roster.value = ok?.roster ?: emptyList()
                 SyncState.pools.value = ok?.pools?.ifEmpty { listOf("default") } ?: listOf("default")
-                SyncState.currentPool.value = ok?.pool?.ifEmpty { "default" } ?: "default"
+                val serverPool = ok?.pool?.ifEmpty { "default" } ?: "default"
+                val wanted = settings.pool
+                if (!wanted.isNullOrEmpty() && wanted != serverPool && ws?.setPool(wanted) == true) {
+                    DebugLog.i("pool: re-applying '$wanted' chosen while offline (server had '$serverPool')")
+                    SyncState.currentPool.value = wanted
+                } else {
+                    SyncState.currentPool.value = serverPool
+                }
                 update("synced with ${ok?.serverName ?: "server"}")
                 refreshNotification()
                 // P1 — hello_ok means the session is fully usable (threshold known,
@@ -904,7 +919,11 @@ class SyncService : Service() {
                         }
                         DebugLog.i("received text (e2e=${ev.enc != null}, readable=$readable, sensitive=$sensitive)")
                     }
-                    ev.blobId != null && imageMime != null && (!ev.onDemand || ev.size in 1L..PREVIEW_CAP_BYTES) -> {
+                    // Eager or on-demand alike, only up to the cap: an eager image is
+                    // fetched whole into memory (+ a decrypted copy + a bitmap), so a
+                    // 30 MB PNG from a desktop was three copies → OOM. Above the cap it
+                    // falls through to the "downloadable" branch instead.
+                    ev.blobId != null && imageMime != null && ev.size in 1L..PREVIEW_CAP_BYTES -> {
                         // Any image (eager, or on-demand within the cap) is fetched + decrypted +
                         // cached locally so the history list can render a real thumbnail.
                         ensureKey()
@@ -942,7 +961,7 @@ class SyncService : Service() {
                             DebugLog.w("inbound image: fetch/decrypt failed for ${ev.blobId}")
                         }
                     }
-                    ev.blobId != null && !ev.onDemand -> {
+                    ev.blobId != null && !ev.onDemand && ev.size in 1L..PREVIEW_CAP_BYTES -> {
                         // Eager (≤ threshold) file of ANY type: fetch, decrypt, and put it
                         // straight on the clipboard so it's immediately pasteable.
                         ensureKey()

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="clip-out" path="clip-out/" />
+    <!-- Debug-log export (shared as a file: the text was hitting the 1 MB Binder limit). -->
+    <cache-path name="share" path="share/" />
 </paths>
