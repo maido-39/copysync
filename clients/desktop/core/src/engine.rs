@@ -244,6 +244,11 @@ enum SendOutcome {
     Down,
 }
 
+/// At most this many blob uploads (and the file read + E2E seal that precede
+/// each) run at once. An Explorer copy of 100 files used to read all 100 into
+/// memory and open 100 concurrent PUTs.
+static UPLOAD_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 /// How long an unacknowledged text clip is worth re-sending after a reconnect.
 /// Older than this, peers have most likely moved on; re-applying stale text over
 /// whatever they copied since would be worse than the lost clip.
@@ -258,6 +263,18 @@ const AUTH_REJECTED_BACKOFF: Duration = Duration::from_secs(300);
 /// flight, so the WS pong/ping/watchdog arms stay live and the server doesn't reap
 /// a genuinely-alive connection mid-transfer (see the on-demand long-poll case).
 enum BlobResult {
+    /// An on-demand advertisement prepared OFF the loop: the file was read,
+    /// hashed / sealed and parked by a worker. The loop inserts the hold and
+    /// sends the `T_CLIP` frame; nothing is uploaded until the server asks.
+    Advertise {
+        ev: ClipEvent,
+        hold: Hold,
+        hist_kind: &'static str,
+        hist_name: String,
+        hist_mime: String,
+        hist_size: i64,
+        emit_json: serde_json::Value,
+    },
     /// An outbound upload finished. On success the loop emits the already-built
     /// `T_CLIP` frame; on failure it surfaces the error and emits nothing.
     Upload {
@@ -1085,10 +1102,10 @@ pub async fn run(
                                 // whose upload failed isn't silently swallowed.
                                 // Upload runs OFF the loop; the T_CLIP frame is emitted
                                 // from the blob_rx arm when the upload completes.
-                                spawn_image_clip(&mut seq, &img, &key, current_targets(&state.targets), &*emit, &http, &cfg, &state.data_dir, &blob_tx, sha, blob_cap);
+                                spawn_image_clip(&mut seq, img, &key, current_targets(&state.targets), &http, &cfg, &state.data_dir, &blob_tx, sha, blob_cap);
                             }
                             Some(Cmd::SendFile(p)) => {
-                                if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir, blob_cap).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
+                                send_file_clip(&mut seq, &p, &key, current_targets(&state.targets), threshold, &*emit, &http, &cfg, &blob_tx, &state.data_dir, blob_cap);
                             }
                             Some(Cmd::LocalFiles(files)) => {
                                 for p in files {
@@ -1097,7 +1114,7 @@ pub async fn run(
                                         dlog!("send", "LocalFiles entry SKIPPED (echo) path={p}");
                                         continue;
                                     }
-                                    if !send_file_clip(&mut sock, &mut seq, &p, &key, current_targets(&state.targets), threshold, &mut on_demand, &mut on_demand_order, &*emit, &hist, &http, &cfg, &blob_tx, &state.data_dir, blob_cap).await { break 'inner "파일 전송 실패 — 제어 채널 끊김".to_string(); }
+                                    send_file_clip(&mut seq, &p, &key, current_targets(&state.targets), threshold, &*emit, &http, &cfg, &blob_tx, &state.data_dir, blob_cap);
                                 }
                             }
                             Some(Cmd::SetPool(name)) => {
@@ -1165,6 +1182,28 @@ pub async fn run(
                         // alongside ws::recv is exactly what keeps the read half live
                         // (pongs flow) while a transfer is in flight.
                         Some(res) = blob_rx.recv() => match res {
+                            BlobResult::Advertise { ev, hold, hist_kind, hist_name, hist_mime, hist_size, emit_json } => {
+                                // Same content re-advertised while the earlier hold is
+                                // still waiting: keep the old hold (dropping the new one
+                                // removes only its own uniquely-named file).
+                                if on_demand.contains_key(&ev.blob_id) {
+                                    drop(hold);
+                                } else {
+                                    hold_on_demand(&mut on_demand, &mut on_demand_order, ev.blob_id.clone(), hold);
+                                }
+                                dlog!("send", "file seq={} name={} blob_id={} advertised on-demand → control channel", ev.seq, hist_name, ev.blob_id);
+                                if ws::send(&mut sock, protocol::T_CLIP, &ev).await.is_err() {
+                                    // The hold is in place; only the advertisement is lost.
+                                    // Re-advertise on the next connection like an upload.
+                                    pending_uploads.push(BlobResult::Upload {
+                                        outcome: Ok(()), ev, hist_kind, hist_preview: hist_name.clone(), hist_mime, hist_size, hist_name,
+                                        emit_json, err_via_error: false, echo_img_sha: None,
+                                    });
+                                    break 'inner "파일 전송 실패 — 제어 채널 끊김(보류 후 재연결 시 재전송)".to_string();
+                                }
+                                add_history(&hist, &ev.ts, hist_kind, "me", "out", &hist_name, &hist_mime, hist_size, &ev.blob_id, &hist_name);
+                                emit.clip(emit_json);
+                            }
                             BlobResult::Upload { outcome, ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, err_via_error, echo_img_sha } => {
                                 match outcome {
                                     Ok(()) => {
@@ -1458,10 +1497,9 @@ fn prune_dir(dir: &Path, max_files: usize, max_bytes: u64) {
 #[allow(clippy::too_many_arguments)]
 fn spawn_image_clip(
     seq: &mut u64,
-    img: &Image,
+    img: Image,
     key: &Option<(Vec<u8>, String)>,
     targets: Targets,
-    emit: &dyn Emitter,
     http: &reqwest::Client,
     cfg: &Config,
     data_dir: &Path,
@@ -1469,58 +1507,60 @@ fn spawn_image_clip(
     echo_sha: String, // idx 9: remembered for echo-dedup only on a successful upload
     blob_cap: i64,
 ) {
-    let png = match clipboard::encode_png(img) {
-        Ok(p) if blob_cap > 0 && p.len() as i64 > blob_cap => {
-            dlog!("send", "image PNG {}B exceeds server blob cap {blob_cap}B — not sent", p.len());
-            emit.error(format!("이미지가 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, p.len() >> 20));
-            return;
-        }
-        Ok(p) => p,
-        Err(e) => {
-            dlog!("send", "image PNG encode FAILED — not sent: {e}");
-            emit.error(format!("이미지 PNG 인코딩 실패 — 전송 안 함: {e}"));
-            return;
-        }
-    };
-    let payload = match key {
-        Some((k, _)) => match e2e::seal(k, &png) {
-            Ok(c) => c,
-            Err(e) => {
-                dlog!("send", "image E2E seal FAILED — not sent: {e}");
-                emit.error(format!("이미지 E2E 암호화 실패 — 전송 안 함: {e}"));
-                return;
-            }
-        },
-        None => png.clone(),
-    };
-    // blob_id and sha256 are pure functions of the bytes we're about to upload, so
-    // we can build the whole ClipEvent now and upload asynchronously.
-    let bid = blob::blob_id(&payload);
     *seq += 1;
-    let ev = ClipEvent {
-        id: protocol::new_id(),
-        seq: *seq,
-        ts: protocol::now_ts(),
-        mime: vec!["image/png".into()],
-        name: "clipboard.png".into(),
-        blob_id: bid,
-        size: png.len() as i64,
-        sha256: sha_hex(&payload),
-        targets,
-        enc: key.as_ref().map(|(_, kid)| EncMeta {
-            alg: e2e::ALG.into(),
-            key_id: kid.clone(),
-            nonce: String::new(),
-        }),
-        ..Default::default()
-    };
-    let preview = cache_outbound_image(data_dir, &png).unwrap_or_else(|| "(클립보드 이미지)".into());
-    let emit_json = serde_json::json!({"direction":"out","kind":"image","name":"clipboard.png","size":png.len()});
-    dlog!("blob", "image upload spawn: {}B payload (e2e={}) seq={}", payload.len(), key.is_some(), *seq);
+    let seq_no = *seq;
+    let key = key.clone();
+    let data_dir = data_dir.to_path_buf();
     let (client, base, token) = (http.clone(), cfg.server_url.clone(), cfg.token.clone());
     let tx = blob_tx.clone();
-    let png_len = png.len() as i64;
     tokio::spawn(async move {
+        let _permit = UPLOAD_SEM.acquire().await;
+        // PNG encode (hundreds of ms for a 4K screenshot) + E2E seal + disk cache
+        // ran on the actor before, starving ws::recv of pongs. Now on a worker.
+        let enc_meta = key.as_ref().map(|(_, kid)| EncMeta { alg: e2e::ALG.into(), key_id: kid.clone(), nonce: String::new() });
+        let e2e_on = key.is_some();
+        let prepared = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, String), String> {
+            let png = clipboard::encode_png(&img).map_err(|e| format!("이미지 PNG 인코딩 실패 — 전송 안 함: {e}"))?;
+            if blob_cap > 0 && png.len() as i64 > blob_cap {
+                return Err(format!("이미지가 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, png.len() >> 20));
+            }
+            let preview = cache_outbound_image(&data_dir, &png).unwrap_or_else(|| "(클립보드 이미지)".into());
+            let png_len = png.len() as i64;
+            let payload = match &key {
+                Some((k, _)) => e2e::seal(k, &png).map_err(|e| format!("이미지 E2E 암호화 실패 — 전송 안 함: {e}"))?,
+                None => png,
+            };
+            Ok((payload, png_len, preview))
+        })
+        .await;
+        let stub = |msg: String| BlobResult::Upload {
+            outcome: Err(("permanent", msg)),
+            ev: ClipEvent { seq: seq_no, name: "clipboard.png".into(), ..Default::default() },
+            hist_kind: "image", hist_preview: String::new(), hist_mime: String::new(), hist_size: 0,
+            hist_name: "clipboard.png".into(), emit_json: serde_json::Value::Null, err_via_error: true, echo_img_sha: None,
+        };
+        let (payload, png_len, preview) = match prepared {
+            Ok(Ok(v)) => v,
+            Ok(Err(msg)) => { dlog!("send", "image prepare FAILED: {msg}"); let _ = tx.send(stub(msg)); return; }
+            Err(e) => { let _ = tx.send(stub(format!("이미지 준비 작업 실패: {e}"))); return; }
+        };
+        // blob_id and sha256 are pure functions of the payload, so the whole
+        // ClipEvent is known before the upload.
+        let ev = ClipEvent {
+            id: protocol::new_id(),
+            seq: seq_no,
+            ts: protocol::now_ts(),
+            mime: vec!["image/png".into()],
+            name: "clipboard.png".into(),
+            blob_id: blob::blob_id(&payload),
+            size: png_len,
+            sha256: sha_hex(&payload),
+            targets,
+            enc: enc_meta,
+            ..Default::default()
+        };
+        let emit_json = serde_json::json!({"direction":"out","kind":"image","name":"clipboard.png","size":png_len});
+        dlog!("blob", "image upload: {}B payload (e2e={e2e_on}) seq={seq_no}", payload.len());
         let outcome = match blob::put_blob(&client, &base, &token, payload).await {
             Ok(b) => { dlog!("blob", "image upload OK: blob_id={b}"); Ok(()) }
             Err(e) => {
@@ -1544,38 +1584,33 @@ fn spawn_image_clip(
     });
 }
 
-/// Prepare a file clip. The on-demand path advertises immediately on the loop
-/// (a small control frame, no blob I/O) and holds the bytes for a later
-/// `blob_request`. The eager path computes the blob id locally, builds the full
-/// `ClipEvent`, and spawns the `put_blob` OFF the loop (reporting back via
-/// `blob_tx`, where the loop emits the `T_CLIP`). Returns `false` only on a real
-/// control-channel send failure (the on-demand advertisement), so the caller can
-/// trigger a reconnect; the eager path never blocks the loop on the network.
+/// Prepare a file clip — entirely OFF the actor loop. Only a cheap `metadata`
+/// runs here; the file read, E2E seal and hashing (which for a large file took
+/// seconds on the loop and starved `ws::recv` of pongs) happen on a worker
+/// under [`UPLOAD_SEM`]. On-demand files come back as a [`BlobResult::Advertise`]
+/// (the loop inserts the hold and sends the small advertisement frame); eager
+/// files are uploaded by the worker and come back as [`BlobResult::Upload`].
 #[allow(clippy::too_many_arguments)]
-async fn send_file_clip(
-    sock: &mut ws::Ws,
+fn send_file_clip(
     seq: &mut u64,
     path: &str,
     key: &Option<(Vec<u8>, String)>,
     targets: Targets,
     threshold: i64,
-    on_demand: &mut HashMap<String, Hold>,
-    on_demand_order: &mut VecDeque<String>,
     emit: &dyn Emitter,
-    hist: &Arc<Mutex<History>>,
     http: &reqwest::Client,
     cfg: &Config,
     blob_tx: &UnboundedSender<BlobResult>,
     data_dir: &Path,
     blob_cap: i64,
-) -> bool {
+) {
     let p = Path::new(path);
     let meta = match std::fs::metadata(p) {
         Ok(m) => m,
         Err(e) => {
             dlog!("send", "file metadata FAILED path={path}: {e}");
             emit.notify("CopySync", &format!("파일을 열 수 없습니다: {e}"));
-            return true;
+            return;
         }
     };
     let size = meta.len() as i64;
@@ -1585,7 +1620,7 @@ async fn send_file_clip(
     if blob_cap > 0 && size > blob_cap {
         dlog!("send", "file {name} ({size}B) exceeds server blob cap ({blob_cap}B) — not sent");
         emit.notify("CopySync", &format!("'{name}'이(가) 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, size >> 20));
-        return true;
+        return;
     }
     let on_demand_mode = threshold > 0 && size > threshold;
     dlog!(
@@ -1595,81 +1630,89 @@ async fn send_file_clip(
     );
 
     *seq += 1;
-    if on_demand_mode {
-        // On-demand: advertise now, upload when the server asks. No blob I/O here,
-        // so this small advertisement frame is fine to send on the loop.
-        let (bid, sha) = match key {
-            Some((k, _)) => {
-                let data = match std::fs::read(p) {
-                    Ok(d) => d,
-                    Err(e) => { dlog!("send", "on-demand file read FAILED path={path}: {e}"); emit.notify("CopySync", &format!("읽기 실패: {e}")); return true; }
-                };
-                let ct = match e2e::seal(k, &data) { Ok(c) => c, Err(e) => { dlog!("send", "on-demand file E2E seal FAILED: {e}"); emit.error(format!("파일 E2E 암호화 실패 — 전송 안 함: {e}")); return true; } };
-                drop(data);
-                let sha = sha_hex(&ct);
-                let bid = format!("sha256:{sha}");
-                // Same content re-advertised: the existing hold (and its file) is
-                // still valid — re-inserting would drop it and delete that file.
-                if !on_demand.contains_key(&bid) {
-                    let hold = match park_sealed(data_dir, &sha, &ct) {
-                        Some(p) => Hold::SealedFile(p),
-                        None => {
-                            dlog!("send", "on-demand dir unwritable; holding {}B ciphertext in RAM", ct.len());
-                            Hold::Sealed(ct)
-                        }
-                    };
-                    hold_on_demand(on_demand, on_demand_order, bid.clone(), hold);
-                }
-                (bid, sha)
-            }
-            None => {
-                let sha = match file_sha_hex(p) { Ok(s) => s, Err(e) => { dlog!("send", "on-demand file hash FAILED path={path}: {e}"); emit.notify("CopySync", &format!("읽기 실패: {e}")); return true; } };
-                let bid = format!("sha256:{sha}");
-                hold_on_demand(on_demand, on_demand_order, bid.clone(), Hold::Plain(p.to_path_buf()));
-                (bid, sha)
-            }
-        };
-        dlog!("send", "file advertised on-demand: blob held for server request");
-        let ev = ClipEvent {
-            id: protocol::new_id(), seq: *seq, ts: protocol::now_ts(),
-            mime: vec![mime.clone()], name: name.clone(), blob_id: bid, size,
-            sha256: sha, on_demand: true, targets,
-            enc: key.as_ref().map(|(_, kid)| EncMeta { alg: e2e::ALG.into(), key_id: kid.clone(), nonce: String::new() }),
-            ..Default::default()
-        };
-        dlog!("send", "file seq={} name={} blob_id={} → control channel", *seq, name, ev.blob_id);
-        if ws::send(sock, protocol::T_CLIP, &ev).await.is_err() {
-            dlog!("send", "file seq={}: ws::send FAILED — control channel down", *seq);
-            return false;
+    let seq_no = *seq;
+    let key = key.clone();
+    let enc_meta = key.as_ref().map(|(_, kid)| EncMeta { alg: e2e::ALG.into(), key_id: kid.clone(), nonce: String::new() });
+    let p = p.to_path_buf();
+    let data_dir = data_dir.to_path_buf();
+    let (client, base, token) = (http.clone(), cfg.server_url.clone(), cfg.token.clone());
+    let tx = blob_tx.clone();
+    let emit_json = serde_json::json!({"direction":"out","kind":kind,"name":name,"size":size,"onDemand":on_demand_mode});
+    let fail = {
+        let name = name.clone();
+        move |msg: String| BlobResult::Upload {
+            outcome: Err(("permanent", msg)),
+            ev: ClipEvent { seq: seq_no, name: name.clone(), ..Default::default() },
+            hist_kind: kind, hist_preview: String::new(), hist_mime: String::new(), hist_size: 0,
+            hist_name: name, emit_json: serde_json::Value::Null, err_via_error: false, echo_img_sha: None,
         }
-        add_history(hist, &ev.ts, kind, "me", "out", &name, &mime, size, &ev.blob_id, &name);
-        emit.clip(serde_json::json!({"direction":"out","kind":kind,"name":name,"size":size,"onDemand":ev.on_demand}));
-        true
-    } else {
-        // Eager: read + (encrypt), build the event with a locally-computed blob id,
-        // then upload OFF the loop and emit the T_CLIP frame when it completes.
-        let data = match std::fs::read(p) {
-            Ok(d) => d,
-            Err(e) => { dlog!("send", "eager file read FAILED path={path}: {e}"); emit.notify("CopySync", &format!("읽기 실패: {e}")); return true; }
-        };
-        let payload = match key {
-            Some((k, _)) => match e2e::seal(k, &data) { Ok(c) => c, Err(e) => { dlog!("send", "eager file E2E seal FAILED: {e}"); emit.error(format!("파일 E2E 암호화 실패 — 전송 안 함: {e}")); return true; } },
-            None => data,
-        };
-        let bid = blob::blob_id(&payload);
-        let ev = ClipEvent {
-            id: protocol::new_id(), seq: *seq, ts: protocol::now_ts(),
-            mime: vec![mime.clone()], name: name.clone(), blob_id: bid, size,
-            sha256: sha_hex(&payload), targets,
-            enc: key.as_ref().map(|(_, kid)| EncMeta { alg: e2e::ALG.into(), key_id: kid.clone(), nonce: String::new() }),
-            ..Default::default()
-        };
-        let emit_json = serde_json::json!({"direction":"out","kind":kind,"name":name,"size":size,"onDemand":false});
-        dlog!("blob", "file upload spawn: {}B payload (e2e={}) seq={}", payload.len(), key.is_some(), *seq);
-        let (client, base, token) = (http.clone(), cfg.server_url.clone(), cfg.token.clone());
-        let tx = blob_tx.clone();
-        let (hist_name, hist_mime) = (name.clone(), mime.clone());
+    };
+    if on_demand_mode {
+        // On-demand: a worker reads + seals (E2E) or hashes the file and parks the
+        // ciphertext; the loop then inserts the hold and advertises. Nothing is
+        // uploaded until the server asks (blob_request).
         tokio::spawn(async move {
+            let _permit = UPLOAD_SEM.acquire().await;
+            let prepared = tokio::task::spawn_blocking(move || -> Result<(Hold, String), String> {
+                match &key {
+                    Some((k, _)) => {
+                        let data = std::fs::read(&p).map_err(|e| format!("읽기 실패: {e}"))?;
+                        let ct = e2e::seal(k, &data).map_err(|e| format!("파일 E2E 암호화 실패 — 전송 안 함: {e}"))?;
+                        drop(data);
+                        let sha = sha_hex(&ct);
+                        let hold = match park_sealed(&data_dir, &sha, &ct) {
+                            Some(path) => Hold::SealedFile(path),
+                            None => Hold::Sealed(ct),
+                        };
+                        Ok((hold, sha))
+                    }
+                    None => {
+                        let sha = file_sha_hex(&p).map_err(|e| format!("읽기 실패: {e}"))?;
+                        Ok((Hold::Plain(p), sha))
+                    }
+                }
+            })
+            .await;
+            let (hold, sha) = match prepared {
+                Ok(Ok(v)) => v,
+                Ok(Err(msg)) => { dlog!("send", "on-demand prepare FAILED seq={seq_no}: {msg}"); let _ = tx.send(fail(msg)); return; }
+                Err(e) => { let _ = tx.send(fail(format!("파일 준비 작업 실패: {e}"))); return; }
+            };
+            let ev = ClipEvent {
+                id: protocol::new_id(), seq: seq_no, ts: protocol::now_ts(),
+                mime: vec![mime.clone()], name: name.clone(), blob_id: format!("sha256:{sha}"), size,
+                sha256: sha, on_demand: true, targets, enc: enc_meta,
+                ..Default::default()
+            };
+            let _ = tx.send(BlobResult::Advertise {
+                ev, hold, hist_kind: kind, hist_name: name, hist_mime: mime, hist_size: size, emit_json,
+            });
+        });
+    } else {
+        // Eager: a worker reads + seals, builds the event from the payload's own
+        // hash, uploads, and reports back; the loop then sends the T_CLIP frame.
+        tokio::spawn(async move {
+            let _permit = UPLOAD_SEM.acquire().await;
+            let prepared = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                let data = std::fs::read(&p).map_err(|e| format!("읽기 실패: {e}"))?;
+                match &key {
+                    Some((k, _)) => e2e::seal(k, &data).map_err(|e| format!("파일 E2E 암호화 실패 — 전송 안 함: {e}")),
+                    None => Ok(data),
+                }
+            })
+            .await;
+            let payload = match prepared {
+                Ok(Ok(v)) => v,
+                Ok(Err(msg)) => { dlog!("send", "eager prepare FAILED seq={seq_no}: {msg}"); let _ = tx.send(fail(msg)); return; }
+                Err(e) => { let _ = tx.send(fail(format!("파일 준비 작업 실패: {e}"))); return; }
+            };
+            let ev = ClipEvent {
+                id: protocol::new_id(), seq: seq_no, ts: protocol::now_ts(),
+                mime: vec![mime.clone()], name: name.clone(), blob_id: blob::blob_id(&payload), size,
+                sha256: sha_hex(&payload), targets, enc: enc_meta,
+                ..Default::default()
+            };
+            dlog!("blob", "file upload: {}B payload seq={seq_no}", payload.len());
             let outcome = match blob::put_blob(&client, &base, &token, payload).await {
                 Ok(b) => { dlog!("blob", "file upload OK: blob_id={b}"); Ok(()) }
                 Err(e) => {
@@ -1682,25 +1725,26 @@ async fn send_file_clip(
                 outcome,
                 ev,
                 hist_kind: kind,
-                hist_preview: hist_name.clone(),
-                hist_mime,
+                hist_preview: name.clone(),
+                hist_mime: mime,
                 hist_size: size,
-                hist_name,
+                hist_name: name,
                 emit_json,
-                err_via_error: false, // file upload errors went to emit.notify
+                err_via_error: false, // file upload errors go to emit.notify
                 echo_img_sha: None,   // files don't use the image echo ring
             });
         });
-        true
     }
 }
 
-/// Write on-demand ciphertext to `data_dir/on-demand/<sha>` so the hold does not
-/// pin the whole file in RAM. None if the directory is unwritable.
+/// Write on-demand ciphertext to `data_dir/on-demand/<sha>.<rand>` so the hold
+/// does not pin the whole file in RAM. The name is unique per hold: two holds for
+/// the same content (re-advertised before the first was served) must not share a
+/// file, since dropping either hold removes its file. None if unwritable.
 fn park_sealed(data_dir: &Path, sha: &str, ct: &[u8]) -> Option<PathBuf> {
     let dir = data_dir.join("on-demand");
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(sha);
+    let path = dir.join(format!("{sha}.{}", protocol::new_id()));
     std::fs::write(&path, ct).ok()?;
     Some(path)
 }
@@ -1753,6 +1797,11 @@ fn hold_on_demand(
 /// the `anyhow` error from `blob::put_blob`/`get_blob`, which embeds the HTTP
 /// status (e.g. "blob PUT 413: …") or a reqwest transport message.
 fn classify_blob_err(e: &anyhow::Error) -> &'static str {
+    // Typed path (blob.rs errors): exact, no string sniffing. A "404" inside a
+    // file size used to misclassify a transport error as permanent.
+    if let Some(be) = e.downcast_ref::<blob::BlobError>() {
+        return if be.transient() { "transient" } else { "permanent" };
+    }
     let s = e.to_string().to_ascii_lowercase();
     // 4xx the client caused → permanent (don't hammer the server).
     for code in ["400", "401", "403", "404", "413", "422"] {
@@ -1864,20 +1913,26 @@ async fn handle_frame(
             if let Ok(br) = serde_json::from_value::<BlobRequest>(d) {
                 if let Some(hold) = on_demand.get(&br.id) {
                     dlog!("blob", "blob_request: serving held blob id={}", br.id);
-                    // Clone/read the bytes on the loop (cheap for Sealed; a local
-                    // disk read for Plain), then upload OFF the loop. The hold is
-                    // dropped from on_demand by the loop on a successful Serve.
-                    let bytes = match hold {
-                        Hold::Sealed(b) => b.clone(),
-                        Hold::SealedFile(p) | Hold::Plain(p) => match std::fs::read(p) {
-                            Ok(b) => b,
-                            Err(e) => { dlog!("blob", "blob_request read FAILED id={}: {e}", br.id); emit.error(format!("요청받은 파일 읽기 실패: {e}")); return; }
-                        },
+                    // Read + upload entirely OFF the loop (a multi-GB on-demand file
+                    // used to be read here, on the actor). The hold is dropped from
+                    // on_demand by the loop on a successful Serve.
+                    let src: Result<Vec<u8>, PathBuf> = match hold {
+                        Hold::Sealed(b) => Ok(b.clone()),
+                        Hold::SealedFile(p) | Hold::Plain(p) => Err(p.clone()),
                     };
                     let (client, base, token) = (http.clone(), cfg.server_url.clone(), cfg.token.clone());
                     let tx = blob_tx.clone();
                     let id = br.id.clone();
                     tokio::spawn(async move {
+                        let _permit = UPLOAD_SEM.acquire().await;
+                        let bytes = match src {
+                            Ok(b) => b,
+                            Err(p) => match tokio::task::spawn_blocking(move || std::fs::read(&p)).await {
+                                Ok(Ok(b)) => b,
+                                Ok(Err(e)) => { dlog!("blob", "blob_request read FAILED id={id}: {e}"); let _ = tx.send(BlobResult::Serve { id, ok: false }); return; }
+                                Err(e) => { dlog!("blob", "blob_request read task FAILED id={id}: {e}"); let _ = tx.send(BlobResult::Serve { id, ok: false }); return; }
+                            },
+                        };
                         let ok = match blob::put_blob(&client, &base, &token, bytes).await {
                             Ok(b) => { dlog!("blob", "blob_request upload OK id={id} blob_id={b}"); true }
                             Err(e) => { let class = classify_blob_err(&e); dlog!("blob", "blob_request upload FAILED ({class}) id={id}: {e}"); false }

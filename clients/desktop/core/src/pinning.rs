@@ -120,7 +120,10 @@ pub fn build_config(pin: [u8; 32]) -> ClientConfig {
 pub fn http_client(pin: [u8; 32]) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(build_config(pin))
-        .timeout(Duration::from_secs(60))
+        // Per-phase, not whole-request: a 60s total deadline made every large
+        // upload on Wi-Fi fail; a stalled socket is still caught by the read timeout.
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .expect("reqwest pinned client")
 }

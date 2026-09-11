@@ -1,8 +1,47 @@
 //! Content-addressed blob channel (`PUT/GET /blob/{sha256:...}`), pinned + bearer.
+//!
+//! Both operations retry transient failures (transport errors, timeouts,
+//! 5xx/429/408) with a short backoff. A 4xx is the client's fault and is
+//! returned at once. Before this there was no retry at all and the clients'
+//! single 60–70s *whole-request* timeout made any large transfer on Wi-Fi fail
+//! deterministically — see the per-phase timeouts in [`pull_client`] and
+//! `pinning::http_client`.
 
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+/// Typed blob-channel failure so callers can classify without string sniffing.
+#[derive(Debug, thiserror::Error)]
+pub enum BlobError {
+    #[error("blob {op} {status}: {body}")]
+    Http { op: &'static str, status: u16, body: String },
+    #[error("blob {op}: {source}")]
+    Transport {
+        op: &'static str,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("blob hash mismatch: requested {requested}, got {got}")]
+    HashMismatch { requested: String, got: String },
+}
+
+impl BlobError {
+    /// Worth retrying (or re-queueing): anything but a definitive 4xx.
+    pub fn transient(&self) -> bool {
+        match self {
+            BlobError::Http { status, .. } => *status >= 500 || matches!(*status, 408 | 429),
+            BlobError::Transport { .. } => true,
+            BlobError::HashMismatch { .. } => false,
+        }
+    }
+}
+
+const ATTEMPTS: u32 = 3;
+
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs(1u64 << (attempt - 1)) // 1s, 2s
+}
 
 /// PUT bytes; the blob id is `sha256:<hex>` of exactly those bytes.
 pub async fn put_blob(
@@ -13,22 +52,29 @@ pub async fn put_blob(
 ) -> anyhow::Result<String> {
     let id = blob_id(&content);
     let url = format!("{}/blob/{}", base.trim_end_matches('/'), id);
-    let resp = client
-        .put(url)
-        .bearer_auth(token)
-        .body(content)
-        .send()
-        .await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let t = resp.text().await.unwrap_or_default();
-        anyhow::bail!("blob PUT {}: {}", status.as_u16(), t.trim());
+    let body = bytes::Bytes::from(content); // refcounted: re-sending an attempt is a cheap clone
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let err = match client.put(&url).bearer_auth(token).body(body.clone()).send().await {
+            Ok(resp) if resp.status().is_success() => return Ok(id),
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                BlobError::Http { op: "PUT", status, body: text.trim().to_string() }
+            }
+            Err(e) => BlobError::Transport { op: "PUT", source: e },
+        };
+        if !err.transient() || attempt >= ATTEMPTS {
+            return Err(err.into());
+        }
+        crate::engine::debug_log("blob", &format!("PUT attempt {attempt}/{ATTEMPTS} failed ({err}); retrying"));
+        tokio::time::sleep(backoff(attempt)).await;
     }
-    Ok(id)
 }
 
 /// GET a blob. The server may long-poll (up to ~60s) while it pulls an on-demand
-/// blob from the origin device, so callers should use a generous timeout client.
+/// blob from the origin device, so callers should use [`pull_client`] for those.
 pub async fn get_blob(
     client: &reqwest::Client,
     base: &str,
@@ -36,30 +82,43 @@ pub async fn get_blob(
     id: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let url = format!("{}/blob/{}", base.trim_end_matches('/'), id);
-    let resp = client.get(url).bearer_auth(token).send().await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("blob GET {}", resp.status().as_u16());
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let err = match client.get(&url).bearer_auth(token).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => {
+                    let bytes = b.to_vec();
+                    // The blob id IS the content address of the bytes: recompute and
+                    // reject a mismatch. This is the integrity guarantee for the
+                    // plaintext path (E2E additionally has GCM over the ciphertext).
+                    let got = blob_id(&bytes);
+                    if got != id {
+                        return Err(BlobError::HashMismatch { requested: id.to_string(), got }.into());
+                    }
+                    return Ok(bytes);
+                }
+                Err(e) => BlobError::Transport { op: "GET", source: e },
+            },
+            Ok(resp) => BlobError::Http { op: "GET", status: resp.status().as_u16(), body: String::new() },
+            Err(e) => BlobError::Transport { op: "GET", source: e },
+        };
+        if !err.transient() || attempt >= ATTEMPTS {
+            return Err(err.into());
+        }
+        crate::engine::debug_log("blob", &format!("GET attempt {attempt}/{ATTEMPTS} failed ({err}); retrying"));
+        tokio::time::sleep(backoff(attempt)).await;
     }
-    let bytes = resp.bytes().await?.to_vec();
-    // idx 4 fix: the blob id IS the content address (sha256:<hex>) of the bytes,
-    // so recompute it on receipt and reject a mismatch. This restores the
-    // content-addressed integrity guarantee for the non-E2E (plaintext) path —
-    // where, unlike E2E, nothing else authenticates the relayed bytes — and is
-    // harmless for E2E (the id covers the ciphertext, which GCM also checks).
-    // Every caller fetches by ev.blob_id, which is always content-addressed, so
-    // this check is always valid.
-    let got = blob_id(&bytes);
-    if got != id {
-        anyhow::bail!("blob hash mismatch: requested {id}, got {got}");
-    }
-    Ok(bytes)
 }
 
-/// A reqwest client with a long timeout for on-demand pulls.
+/// A reqwest client for on-demand pulls. Per-phase timeouts instead of one
+/// whole-request deadline: the server's broker long-poll can take ~60s before
+/// the first byte, and the body itself may be hundreds of MB on Wi-Fi.
 pub fn pull_client(pin: [u8; 32]) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(crate::pinning::build_config(pin))
-        .timeout(Duration::from_secs(70))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(90))
         .build()
         .expect("reqwest pull client")
 }

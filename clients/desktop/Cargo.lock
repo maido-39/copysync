@@ -1004,6 +1004,7 @@ dependencies = [
  "arboard",
  "argon2",
  "base64 0.22.1",
+ "bytes",
  "clipboard-win",
  "dirs 5.0.1",
  "futures-util",
