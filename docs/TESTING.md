@@ -191,7 +191,8 @@ RDP **세션 끊김** 분기(`WTSDisconnected` → `reads SUSPENDED: 세션 연�
 드라이런 — 환경 변수 `COPYSYNC_SIMULATE_RDP_DISCONNECT=1`로 에이전트/GUI를 띄우면 엔진이 즉시
 `reads SUSPENDED`를 기록하고 클립보드를 건드리지 않아야 합니다. 실제 RDP 세션에서는
 `COPYSYNC_DEBUG=1`로 실행 후 세션을 끊었다가 다시 붙어 `engine.log`의 `reads SUSPENDED` →
-`reads RESUMED` 쌍을 확인하세요. 실제 RDP 세션 끊김 분기(`WTSDisconnected`)는 RDP
+`reads RESUMED` 쌍을 확인하세요(2026-10-18 Windows 10 실기기에서 확인: 끊김 중 읽기 0회, 복귀 시 자동 재개).
+주의: 세션 0(서비스·SSH 셸·비대화형 작업)은 WTS가 항상 Disconnected로 보고하므로 가드 대상에서 제외됩니다. 실제 RDP 세션 끊김 분기(`WTSDisconnected`)는 RDP
 세션에서 `COPYSYNC_DEBUG=1`로 실행한 뒤 세션을 끊고 `engine.log`의 `reads SUSPENDED` 로그로
 확인하세요.
 
