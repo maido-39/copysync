@@ -391,6 +391,8 @@ mod winguard {
     }
     #[link(name = "kernel32")]
     extern "system" {
+        pub fn GetCurrentProcessId() -> u32;
+        pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
         pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         pub fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
         pub fn CloseHandle(h: *mut c_void) -> i32;
@@ -445,6 +447,15 @@ pub fn session_disconnected() -> bool {
     use winguard::*;
     if let Some(forced) = session_override() {
         return forced;
+    }
+    // Session 0 (services, SSH shells, scheduled tasks without /IT) is reported
+    // by WTS as "disconnected" permanently — verified on Windows 10 19045. It has
+    // no RDP clipboard redirector, so the hang this guard prevents cannot occur
+    // there; without this exception an agent started from such a context would
+    // never read the clipboard at all. Only interactive sessions (id ≥ 1) count.
+    let mut sid: u32 = 0;
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) } != 0 && sid == 0 {
+        return false;
     }
     let mut buf: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut len: u32 = 0;
@@ -545,10 +556,11 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image> {
 
 #[cfg(test)]
 mod tests {
-    /// The real WTS session query (no override): on a console / Wine session it
-    /// must answer "connected" and `read_blocked` must stay quiet. Runs on the
-    /// Windows build (natively or under Wine) — exercises the actual
-    /// WTSQuerySessionInformationW call path (buffer, state decode, free).
+    /// The real WTS session query (no override): on a console / active RDP /
+    /// Wine session it must answer "connected", and in session 0 (an SSH shell
+    /// or a service — WTS reports that one as permanently disconnected) the
+    /// guard must still stay quiet. Verified on Windows 10 19045 over SSH
+    /// (session 0) and inside the RDP session, plus Wine.
     #[cfg(windows)]
     #[test]
     fn wts_session_query_reports_connected_on_console() {
