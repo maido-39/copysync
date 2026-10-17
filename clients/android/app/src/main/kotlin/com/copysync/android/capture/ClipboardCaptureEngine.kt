@@ -15,7 +15,12 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
-private const val DEBOUNCE_MS = 350L
+// Collapses the burst of "Denying clipboard access" lines ONE copy produces
+// (every background listener is denied at once, within a few ms). Shorter than a
+// human can copy twice (~200 ms+): with 350 ms the trailing read still capped
+// capture at one per window and lost every 2nd of copies ~180 ms apart; a
+// duplicate read of the same content is harmless (echo guard dedups by hash).
+private const val DEBOUNCE_MS = 120L
 
 /** A captured clipboard item: plain text, or binary content (image or file). */
 sealed interface Captured {
