@@ -406,6 +406,36 @@ mod winguard {
     pub const WTS_DISCONNECTED: u32 = 4; // WTSDisconnected
 }
 
+/// Test / field-diagnostic override for [`session_disconnected`]: 0 = ask the
+/// OS, 1 = report "disconnected", 2 = report "connected". Set by
+/// [`simulate_session_disconnected`] (tests) or the environment variable
+/// `COPYSYNC_SIMULATE_RDP_DISCONNECT=1` (a dry run of the suspension path on any
+/// machine, no RDP needed: the engine must log `reads SUSPENDED` and stop
+/// touching the clipboard until the variable is cleared / the process restarts).
+static SESSION_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Force the session state seen by [`session_disconnected`] (`None` = real OS query).
+pub fn simulate_session_disconnected(state: Option<bool>) {
+    use std::sync::atomic::Ordering;
+    SESSION_OVERRIDE.store(match state { None => 0, Some(true) => 1, Some(false) => 2 }, Ordering::SeqCst);
+}
+
+fn session_override() -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match SESSION_OVERRIDE.load(Ordering::SeqCst) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => {
+            if *ENV.get_or_init(|| std::env::var("COPYSYNC_SIMULATE_RDP_DISCONNECT").map(|v| v == "1").unwrap_or(false)) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Is this interactive session currently DISCONNECTED (an RDP session whose
 /// client went away)? Nobody is copying, and the RDP clipboard owner cannot
 /// render — reading now is the classic way to wedge the clipboard. `false` on a
@@ -413,6 +443,9 @@ mod winguard {
 #[cfg(windows)]
 pub fn session_disconnected() -> bool {
     use winguard::*;
+    if let Some(forced) = session_override() {
+        return forced;
+    }
     let mut buf: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut len: u32 = 0;
     let ok = unsafe { WTSQuerySessionInformationW(std::ptr::null_mut(), WTS_CURRENT_SESSION, WTS_CONNECT_STATE, &mut buf, &mut len) };
@@ -425,7 +458,7 @@ pub fn session_disconnected() -> bool {
 }
 #[cfg(not(windows))]
 pub fn session_disconnected() -> bool {
-    false
+    session_override().unwrap_or(false)
 }
 
 /// Executable name of the clipboard owner's process, for diagnostics.
@@ -481,6 +514,11 @@ pub fn read_blocked() -> Option<String> {
 }
 #[cfg(not(windows))]
 pub fn read_blocked() -> Option<String> {
+    // Only the (simulated) session state applies off Windows; the hung-owner
+    // probe is a Win32 concept.
+    if session_disconnected() {
+        return Some("세션 연결 끊김(RDP) — 클립보드 소유 앱이 렌더링할 수 없음".to_string());
+    }
     None
 }
 

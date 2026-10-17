@@ -183,7 +183,15 @@ Xvfb). Wine이 user32 클립보드·동기 `WM_RENDERFORMAT`·`IsHungAppWindow`�
 
 ```bash
 bash clients/desktop/verify_win_hang.sh
-``` 실제 RDP 세션 끊김 분기(`WTSDisconnected`)는 RDP
+```
+
+RDP **세션 끊김** 분기(`WTSDisconnected` → `reads SUSPENDED: 세션 연결 끊김`)는 세션 상태를
+시뮬레이션해 검증합니다: 단위 테스트 `engine::rdp_tests`(끊김 동안 읽기 0회·중단 보고 1회·복귀
+시 재개 보고; 네이티브와 Wine의 Windows 빌드 모두 실행)와, 아무 PC에서나 돌려 볼 수 있는 필드
+드라이런 — 환경 변수 `COPYSYNC_SIMULATE_RDP_DISCONNECT=1`로 에이전트/GUI를 띄우면 엔진이 즉시
+`reads SUSPENDED`를 기록하고 클립보드를 건드리지 않아야 합니다. 실제 RDP 세션에서는
+`COPYSYNC_DEBUG=1`로 실행 후 세션을 끊었다가 다시 붙어 `engine.log`의 `reads SUSPENDED` →
+`reads RESUMED` 쌍을 확인하세요. 실제 RDP 세션 끊김 분기(`WTSDisconnected`)는 RDP
 세션에서 `COPYSYNC_DEBUG=1`로 실행한 뒤 세션을 끊고 `engine.log`의 `reads SUSPENDED` 로그로
 확인하세요.
 

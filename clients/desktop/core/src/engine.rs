@@ -2637,3 +2637,58 @@ fn add_history(
 }
 
 const HISTORY_MAX_ROWS: i64 = 2000;
+
+#[cfg(test)]
+mod rdp_tests {
+    use super::*;
+
+    /// Captures `cliplog` lines so the suspend/resume transitions are observable.
+    struct Capture(Mutex<Vec<String>>);
+    impl Emitter for Capture {
+        fn status(&self, _: &Status) {}
+        fn clip(&self, _: serde_json::Value) {}
+        fn roster(&self, _: &[RosterDevice]) {}
+        fn reconnect(&self, _: String) {}
+        fn error(&self, _: String) {}
+        fn cliplog(&self, msg: String) {
+            self.0.lock().unwrap().push(msg);
+        }
+        fn notify(&self, _: &str, _: &str) {}
+    }
+
+    /// The RDP-disconnect branch of the clipboard guard, driven through the real
+    /// `poll_once` with the session state simulated (the WTS query itself is a
+    /// one-line OS call; what matters is that a "disconnected" answer stops every
+    /// read, is reported once, and reads resume once the session is back).
+    #[test]
+    fn disconnected_session_suspends_reads_once_and_resumes() {
+        let _guard = RDP_TEST_LOCK.lock().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+        let cap = Arc::new(Capture(Mutex::new(Vec::new())));
+        let emit: Arc<dyn Emitter> = cap.clone();
+        let mut st = ClipState::new();
+
+        clipboard::simulate_session_disconnected(Some(true));
+        assert!(!poll_once(&tx, &emit, &mut st), "a blocked poll reads nothing");
+        assert!(!poll_once(&tx, &emit, &mut st));
+        assert!(!poll_once(&tx, &emit, &mut st));
+        assert!(rx.try_recv().is_err(), "no clipboard command may be sent while disconnected");
+        assert_eq!(st.blocked_reason.as_deref(), Some("세션 연결 끊김(RDP) — 클립보드 소유 앱이 렌더링할 수 없음"));
+        {
+            let logs = cap.0.lock().unwrap();
+            let suspended: Vec<_> = logs.iter().filter(|l| l.contains("일시 중단") && l.contains("세션 연결 끊김")).collect();
+            assert_eq!(suspended.len(), 1, "the suspension is reported exactly once, not per poll: {logs:?}");
+        }
+
+        // Session back: the next poll reports the resumption and reads again
+        // (headless here, so the read itself may fail — the state machine is what
+        // is under test).
+        clipboard::simulate_session_disconnected(Some(false));
+        let _ = poll_once(&tx, &emit, &mut st);
+        assert!(st.blocked_reason.is_none());
+        assert!(cap.0.lock().unwrap().iter().any(|l| l.contains("재개")), "resumption must be reported");
+        clipboard::simulate_session_disconnected(None);
+    }
+
+    static RDP_TEST_LOCK: Mutex<()> = Mutex::new(());
+}
