@@ -175,7 +175,15 @@ cd clients/desktop && cargo test -p copysync-core --test win_hung_owner
 
 지연 렌더 포맷을 등록한 뒤 메시지 펌프를 멈춘 클립보드 소유자(= 세션이 끊긴 rdpclip.exe)를
 테스트가 직접 만들어, `read_blocked()`가 소유 프로세스명과 함께 감지하고 워커 스레드의 읽기가
-실제로 블록되는지 확인합니다(약 10초). 실제 RDP 세션 끊김 분기(`WTSDisconnected`)는 RDP
+실제로 블록되는지 확인합니다(약 10초).
+
+Windows 호스트가 없으면 Linux에서 Wine으로 실행할 수 있습니다(크로스 빌드 → Wine 11 컨테이너,
+Xvfb). Wine이 user32 클립보드·동기 `WM_RENDERFORMAT`·`IsHungAppWindow`를 구현하므로 감지
+로직은 그대로 검증됩니다(2026-10-17 PASS, 7.3s):
+
+```bash
+bash clients/desktop/verify_win_hang.sh
+``` 실제 RDP 세션 끊김 분기(`WTSDisconnected`)는 RDP
 세션에서 `COPYSYNC_DEBUG=1`로 실행한 뒤 세션을 끊고 `engine.log`의 `reads SUSPENDED` 로그로
 확인하세요.
 
