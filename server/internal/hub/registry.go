@@ -124,6 +124,13 @@ func (h *Hub) handleSetPool(id model.DeviceID, pool string) {
 	// just length and printability.
 	if len(pool) > maxPoolNameLen || strings.ContainsFunc(pool, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 		h.log.Warn("rejected set_pool", "device", id, "len", len(pool))
+		// Tell the device (it otherwise assumes success — copyctl printed
+		// "set pool to …" and the UI showed the new name).
+		if c, ok := h.clients[id]; ok {
+			if b, err := protocol.Encode(protocol.TypeError, protocol.Error{Code: "bad_pool", Message: "pool name must be printable and at most 64 characters"}); err == nil {
+				c.Enqueue(b)
+			}
+		}
 		return
 	}
 	dev, found := h.device(id)

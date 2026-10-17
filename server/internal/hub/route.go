@@ -37,6 +37,13 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 		h.log.Warn("rejected plaintext clip while E2E enforced", "device", ev.OriginDevice)
 		return RouteResult{Status: protocol.AckRejected, Message: RejectE2ERequired}
 	}
+	// An on-demand blob that could never be supplied: the origin's eventual PUT
+	// would get 413, after every recipient's GET had long-polled for 60s and
+	// 504'd. Refuse up front so the sender learns immediately.
+	if ev.OnDemand && ev.BlobID != "" && settings.BlobMaxBytes > 0 && ev.Size > settings.BlobMaxBytes {
+		h.log.Warn("rejected on-demand clip over blob cap", "device", ev.OriginDevice, "size", ev.Size, "cap", settings.BlobMaxBytes)
+		return RouteResult{Status: protocol.AckRejected, Message: RejectTooLarge}
+	}
 	h.publishMonitor(ev, settings.E2EEnabled)
 	{
 		now, size := h.now(), ev.Size

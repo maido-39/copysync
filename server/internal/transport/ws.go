@@ -247,7 +247,17 @@ func readPump(ctx context.Context, c *websocket.Conn, client *hub.Client, d Deps
 		case protocol.TypeClip:
 			var ev model.ClipEvent
 			if err := env.Decode(&ev); err != nil {
-				d.Log.Warn("dropping undecodable clip frame", "device", originID, "err", err)
+				// Tell the sender instead of leaving it to time out waiting for an
+				// ack. The id is recovered from a loose decode (the failure is
+				// typically in `targets`), so the client can correlate.
+				d.Log.Warn("rejecting undecodable clip frame", "device", originID, "err", err)
+				var hdr struct {
+					ID string `json:"id"`
+				}
+				_ = env.Decode(&hdr)
+				if b, err := protocol.Encode(protocol.TypeAck, protocol.Ack{ID: hdr.ID, Status: protocol.AckRejected, Message: hub.RejectBadClip}); err == nil {
+					client.Enqueue(b)
+				}
 				continue
 			}
 			// Trust the authenticated identity, not the client's self-report.

@@ -132,8 +132,13 @@ func (h *Hub) feedQueue(c *Client, after uint64) {
 func (h *Hub) enqueue(id model.DeviceID, ev model.ClipEvent, depth int) {
 	item := model.QueueItem{Event: ev, EnqueuedAt: h.now()}
 	h.async(func() {
-		if _, err := h.store.Enqueue(id, item, depth); err != nil {
+		trimmed, err := h.store.Enqueue(id, item, depth)
+		if err != nil {
 			h.log.Warn("enqueue failed", "device", id, "err", err)
+		} else if trimmed > 0 {
+			// Depth cap reached: the oldest queued clips for this device were
+			// dropped (previously silent).
+			h.log.Warn("offline queue full — oldest clips dropped", "device", id, "dropped", trimmed, "depth", depth)
 		}
 	})
 }

@@ -48,10 +48,28 @@ func cmdPool(args []string) error {
 	if err := writeMsg(ctx, conn, protocol.TypeSetPool, protocol.SetPool{Pool: name}); err != nil {
 		return err
 	}
-	fmt.Printf("set pool to %q on %q\n", name, ok.ServerName)
-	// Give the server a moment to persist before we close the connection.
-	rctx, rcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	// Wait for the server's verdict: it rejects an invalid name with an `error`
+	// frame and confirms a change by broadcasting our own presence with the new
+	// pool. (Before, we printed success before any reply.)
+	rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
 	defer rcancel()
-	_, _ = readMsg(rctx, conn)
-	return nil
+	for {
+		env, err := readMsg(rctx, conn)
+		if err != nil {
+			fmt.Printf("set pool to %q on %q (no confirmation received)\n", name, ok.ServerName)
+			return nil
+		}
+		switch env.T {
+		case protocol.TypeError:
+			var e protocol.Error
+			_ = env.Decode(&e)
+			return fmt.Errorf("server rejected pool %q: %s (%s)", name, e.Message, e.Code)
+		case protocol.TypePresence:
+			var p protocol.Presence
+			if env.Decode(&p) == nil && string(p.Device.ID) == cfg.DeviceID && p.Device.Pool == name {
+				fmt.Printf("set pool to %q on %q\n", name, ok.ServerName)
+				return nil
+			}
+		}
+	}
 }

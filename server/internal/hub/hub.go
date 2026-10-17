@@ -51,6 +51,8 @@ type RouteResult struct {
 const (
 	RejectE2ERequired = "e2e_required"
 	RejectBadBlobID   = "bad_blob_id"
+	RejectBadClip     = "bad_clip"  // frame did not decode (transport-level)
+	RejectTooLarge    = "too_large" // on-demand blob larger than the server's blobMaxBytes
 )
 
 type routeReq struct {
@@ -216,6 +218,11 @@ func (h *Hub) async(fn func()) {
 		fn()
 	}
 }
+
+// FlushWrites is flushWrites for callers outside the package (the blob HTTP
+// handler consults the persisted blob ACL as a fallback and must not race the
+// async SetBlobACL that is still sitting in the worker).
+func (h *Hub) FlushWrites() { h.flushWrites() }
 
 // flushWrites blocks until every write scheduled before it has been applied.
 // The offline-queue reader (Register / feedQueue, on the transport goroutine)

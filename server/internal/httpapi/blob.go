@@ -197,6 +197,12 @@ func (s *Server) handleBlobGet(w http.ResponseWriter, r *http.Request) {
 	authMode := "hub-acl"
 	authorized := s.hub != nil && s.hub.AuthorizedForBlob(model.BlobID(id), dev.ID, hub.BlobFetch)
 	if !authorized {
+		// The persisted ACL is written by the hub's async worker; a recipient
+		// that fetches right after a send-and-exit origin disconnected could
+		// otherwise read the record before SetBlobACL landed and get a 404.
+		if s.hub != nil {
+			s.hub.FlushWrites()
+		}
 		// The hub's in-memory ACL is pruned when the origin disconnects, so a fetch
 		// for an offline-queued or send-and-exit blob would 404 while the bytes sit
 		// on disk. Fall back to the ACL persisted on the blob record (origin ∪

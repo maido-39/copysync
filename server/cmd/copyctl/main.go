@@ -181,7 +181,7 @@ func cmdSend(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("sent %s → status=%s queuedFor=%v\n", id, ack.Status, ack.QueuedFor)
+		fmt.Printf("sent %s → status=%s queuedFor=%v%s\n", id, ack.Status, ack.QueuedFor, ackReason(ack))
 		return nil
 	}
 
@@ -203,7 +203,7 @@ func cmdSend(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("sent %s → status=%s queuedFor=%v\n", id, ack.Status, ack.QueuedFor)
+		fmt.Printf("sent %s → status=%s queuedFor=%v%s\n", id, ack.Status, ack.QueuedFor, ackReason(ack))
 		return nil
 	}
 	return fmt.Errorf("provide --text or --file")
@@ -476,6 +476,14 @@ func cmdRun(args []string) error {
 		cl.hist.append("out", cfg.DeviceID, text, "")
 	})
 	return nil
+}
+
+// ackReason renders a rejection reason (" reason=e2e_required") for an ack line.
+func ackReason(a protocol.Ack) string {
+	if a.Message == "" {
+		return ""
+	}
+	return " reason=" + a.Message
 }
 
 func cmdHistory(args []string) error {
