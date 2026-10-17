@@ -84,13 +84,13 @@ impl std::error::Error for HelloRejected {}
 
 /// Send one control frame.
 pub async fn send<T: Serialize>(ws: &mut Ws, t: &str, d: &T) -> Result<()> {
-    ws.send(Message::Binary(encode(t, d)?.into())).await?;
+    ws.send(Message::Binary(encode(t, d)?)).await?;
     Ok(())
 }
 
 /// Send a WebSocket ping (a liveness probe the actor issues periodically).
 pub async fn ping(ws: &mut Ws) -> Result<()> {
-    ws.send(Message::Ping(Vec::new().into())).await?;
+    ws.send(Message::Ping(Vec::new())).await?;
     Ok(())
 }
 

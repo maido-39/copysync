@@ -2,10 +2,10 @@
 //! `main.rs` so a native (non-WebView) client can reuse the exact same hardened
 //! protocol/reconnect/crypto logic. The two Tauri couplings are abstracted away:
 //!
-//!   * [`Emitter`]    — UI sink (status/clip/roster/error/toast); the host wires
-//!                      it to whatever UI it has (egui, Tauri `app.emit`, …).
-//!   * [`EngineState`] — engine-owned shared state (history, status, roster,
-//!                      targets, flags, reconnect signal, paths).
+//! * [`Emitter`] — UI sink (status/clip/roster/error/toast); the host wires it
+//!   to whatever UI it has (egui, Tauri `app.emit`, …).
+//! * [`EngineState`] — engine-owned shared state (history, status, roster,
+//!   targets, flags, reconnect signal, paths).
 //!
 //! Everything else is byte-for-byte the same as the Tauri copy: the watchdog +
 //! exponential backoff reconnect loop, echo-dedup, on-demand blob holds, the
@@ -95,6 +95,13 @@ fn log_path() -> Option<PathBuf> {
 /// Append one already-formatted line (target + message) to the engine log with an
 /// RFC3339 UTC timestamp. Never panics; failures to write are themselves dropped
 /// (there is nowhere safer to report them). No-op unless debug is enabled.
+/// RFC3339 UTC "now" — shared by the engine, agent and GUI logs so the three
+/// files can be cross-referenced (the agent log used a bare HH:MM:SS before).
+pub fn timestamp_rfc3339() -> String {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+    OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default()
+}
+
 pub fn debug_log(target: &str, msg: &str) {
     if !debug_enabled() {
         return;
@@ -235,6 +242,7 @@ impl OfflineStash {
 }
 
 /// Outcome of a text-clip send on the control channel.
+#[allow(clippy::large_enum_variant)] // one value per send; boxing the event buys nothing
 enum SendOutcome {
     /// On the wire; the event is returned so the caller can await its ack.
     Sent(ClipEvent),
@@ -471,6 +479,9 @@ struct ClipState {
     last_img: String,
     last_files: String,
     had_rich_last: bool,
+    /// Why reads are currently being skipped (disconnected RDP session, hung
+    /// clipboard owner) — kept so the transition is logged once, not per poll.
+    blocked_reason: Option<String>,
 }
 
 impl ClipState {
@@ -481,6 +492,7 @@ impl ClipState {
             last_img: String::new(),
             last_files: String::new(),
             had_rich_last: false,
+            blocked_reason: None,
         }
     }
 }
@@ -533,19 +545,21 @@ fn clipboard_loop_inner(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
                     }
                     drop(shutdown); // PostMessage → unblocks monitor.recv()
                 });
-                let mut st = ClipState::new();
+                // All reads run on the guarded reader thread; THIS thread only pumps
+                // the listener window's messages and signals it, so a read that
+                // blocks inside GetClipboardData (hung owner) can never freeze the
+                // pump, and we never stack a second blocked read behind it.
+                let mut reader = GuardedReader::spawn(tx.clone(), emit.clone());
                 // Process whatever is already on the clipboard at startup, then react
                 // to each change event.
-                poll_once(&tx, &emit, &mut st);
-                retry_uncommitted(&tx, &emit, &mut st);
+                reader.kick(&emit);
                 loop {
                     match monitor.recv() {
                         Ok(true) => {
                             if tx.is_closed() {
                                 return;
                             }
-                            poll_once(&tx, &emit, &mut st);
-                            retry_uncommitted(&tx, &emit, &mut st);
+                            reader.kick(&emit);
                         }
                         Ok(false) => return, // shutdown requested (engine stopped)
                         Err(e) => {
@@ -554,8 +568,7 @@ fn clipboard_loop_inner(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
                                 return;
                             }
                             std::thread::sleep(Duration::from_millis(300));
-                            poll_once(&tx, &emit, &mut st);
-                            retry_uncommitted(&tx, &emit, &mut st);
+                            reader.kick(&emit);
                         }
                     }
                 }
@@ -568,6 +581,78 @@ fn clipboard_loop_inner(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
     }
     #[cfg(not(windows))]
     clipboard_poll_loop(tx, emit);
+}
+
+/// The clipboard READER thread for the Windows event driver, with a watchdog.
+///
+/// `GetClipboardData` can block forever (a hung owner's WM_RENDERFORMAT — see
+/// clipboard.rs `winguard`). Running reads on their own thread means the
+/// listener window's message pump keeps going and the engine keeps relaying
+/// inbound clips; the watchdog tells the user WHICH app is holding things up
+/// after 10s instead of the whole watcher silently dying; and `kick` never
+/// queues a second read behind a blocked one. When the owner finally answers
+/// (or its window is destroyed, e.g. rdpclip restarting on RDP reconnect) the
+/// read returns and capture resumes without an app restart.
+#[cfg(windows)]
+struct GuardedReader {
+    job_tx: std::sync::mpsc::Sender<()>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+    outstanding_since: Option<Instant>,
+    warned: bool,
+}
+
+#[cfg(windows)]
+impl GuardedReader {
+    const WARN_AFTER: Duration = Duration::from_secs(10);
+
+    fn spawn(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("copysync-clip-reader".into())
+            .spawn(move || {
+                let mut st = ClipState::new();
+                while job_rx.recv().is_ok() {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    poll_once(&tx, &emit, &mut st);
+                    retry_uncommitted(&tx, &emit, &mut st);
+                    if done_tx.send(()).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("spawn clipboard reader thread");
+        GuardedReader { job_tx, done_rx, outstanding_since: None, warned: false }
+    }
+
+    /// Ask for one read of the current generation (coalesces with an in-flight one).
+    fn kick(&mut self, emit: &Arc<dyn Emitter>) {
+        while self.done_rx.try_recv().is_ok() {
+            if self.warned {
+                debug_log("clipboard", "blocked read finally returned — capture resumed");
+                emit.cliplog("클립보드 소유 앱이 응답해 읽기가 재개되었습니다".to_string());
+            }
+            self.outstanding_since = None;
+            self.warned = false;
+        }
+        if let Some(since) = self.outstanding_since {
+            if !self.warned && since.elapsed() >= Self::WARN_AFTER {
+                self.warned = true;
+                let owner = clipboard::owner_name().unwrap_or_else(|| "알 수 없음".into());
+                debug_log("clipboard", &format!("read blocked for {}s inside GetClipboardData; clipboard owner={owner}", since.elapsed().as_secs()));
+                emit.error(format!(
+                    "클립보드 읽기가 {}초 이상 응답하지 않습니다 — 클립보드 소유 앱({owner})이 지연 렌더링 요청에 답하지 않는 중입니다. 그동안 다른 앱의 복사/붙여넣기도 막힐 수 있습니다. 소유 앱(RDP면 원격 연결)이 복구되면 자동 재개됩니다.",
+                    since.elapsed().as_secs()
+                ));
+            }
+            return; // never stack a second blocked read
+        }
+        if self.job_tx.send(()).is_ok() {
+            self.outstanding_since = Some(Instant::now());
+        }
+    }
 }
 
 /// Event-driver companion to [`poll_once`]. `poll_once` deliberately does NOT
@@ -602,9 +687,25 @@ fn retry_uncommitted(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mu
 /// Used on non-Windows and as the Windows fallback if the event listener fails.
 fn clipboard_poll_loop(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
     let mut st = ClipState::new();
+    // Consecutive polls in which NO format could be read. On a headless box (no
+    // DISPLAY / X11 unreachable) every poll failed after a connection timeout and
+    // logged a line at 0.8s intervals forever; after a few in a row we slow down
+    // and say so once — a working display resets it.
+    let mut unreadable: u32 = 0;
     loop {
-        poll_once(&tx, &emit, &mut st);
-        std::thread::sleep(Duration::from_millis(800));
+        if poll_once(&tx, &emit, &mut st) {
+            if unreadable >= 5 {
+                debug_log("clipboard", "clipboard readable again — resuming 800ms polling");
+            }
+            unreadable = 0;
+        } else {
+            unreadable = unreadable.saturating_add(1);
+            if unreadable == 5 {
+                debug_log("clipboard", "clipboard unreadable 5 polls in a row (no display?) — polling every 10s until it recovers");
+            }
+        }
+        let wait = if unreadable >= 5 { Duration::from_secs(10) } else { Duration::from_millis(800) };
+        std::thread::sleep(wait);
         if tx.is_closed() {
             return;
         }
@@ -616,7 +717,30 @@ fn clipboard_poll_loop(tx: UnboundedSender<Cmd>, emit: Arc<dyn Emitter>) {
 /// drivers. On Windows the sequence-number guard short-circuits an unchanged
 /// clipboard (so a duplicate event is cheap); elsewhere `seq_num()` is None and
 /// every call reads content.
-fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipState) {
+fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipState) -> bool {
+    // Refuse to READ while it would wedge: a disconnected RDP session or a
+    // clipboard owner that is not pumping messages means GetClipboardData's
+    // synchronous WM_RENDERFORMAT would never return — with the clipboard held
+    // open by us, killing copy/paste for every app on the machine (see
+    // clipboard.rs `winguard`). Nothing is lost: the generation stays
+    // uncommitted and is read once the condition clears.
+    match clipboard::read_blocked() {
+        Some(why) => {
+            if st.blocked_reason.as_deref() != Some(why.as_str()) {
+                debug_log("clipboard", &format!("reads SUSPENDED: {why}"));
+                emit.cliplog(format!("클립보드 읽기 일시 중단: {why} — 복구되면 자동 재개"));
+                st.blocked_reason = Some(why);
+            }
+            return false;
+        }
+        None => {
+            if st.blocked_reason.take().is_some() {
+                debug_log("clipboard", "reads RESUMED");
+                emit.cliplog("클립보드 읽기 재개".to_string());
+            }
+        }
+    }
+    let mut any_read_ok = true;
     let last_seq = &mut st.last_seq;
     let last_text = &mut st.last_text;
     let last_img = &mut st.last_img;
@@ -627,7 +751,7 @@ fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipSt
         // re-opening it every tick contends with RDP's redirector and drops copies.
         // Elsewhere seq_num() is None, so we keep polling content every tick.
         let seq = clipboard::seq_num();
-        let changed = seq.map_or(true, |s| Some(s) != *last_seq);
+        let changed = seq.is_none_or(|s| Some(s) != *last_seq);
         if changed {
             // NOTE: do NOT commit `last_seq` yet — only after at least one format
             // read succeeds. A transiently-locked clipboard generation (RDP
@@ -749,6 +873,7 @@ fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipSt
             }
             *had_rich_last = had_rich;
 
+            any_read_ok = read_ok;
             if read_ok {
                 // Only now mark this generation as consumed.
                 if let Some(s) = seq {
@@ -768,6 +893,7 @@ fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipSt
                 if clipboard::format_count() == Some(0) {
                     dlog!("clipboard", "gen: clipboard empty — committing");
                     *last_seq = Some(s);
+                    any_read_ok = true;
                 } else if let Some(names) = clipboard::get_virtual_file_names() {
                     emit.cliplog(format!(
                         "RDP/가상 파일 복사 감지: {} — CF_HDROP가 아닌 스트리밍 파일(FileContents)이라 아직 동기화하지 못합니다.",
@@ -796,6 +922,7 @@ fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipSt
             }
         }
     }
+    any_read_ok
 }
 
 fn current_targets(t: &Arc<Mutex<Targets>>) -> Targets {
@@ -930,10 +1057,9 @@ pub async fn run(
                         dlog!("send", "dropping {stale} unacked text clip(s) older than {}s", ACK_RESEND_MAX_AGE.as_secs());
                         emit.error(format!("서버 확인을 받지 못한 클립 {stale}개를 폐기했습니다 (연결 끊김 중 오래됨)"));
                     }
-                    for i in 0..pending_acks.len() {
-                        let ev = pending_acks[i].1.clone();
+                    for (_, ev) in &pending_acks {
                         dlog!("send", "re-sending unacked text clip id={} seq={}", ev.id, ev.seq);
-                        if ws::send(&mut sock, protocol::T_CLIP, &ev).await.is_err() {
+                        if ws::send(&mut sock, protocol::T_CLIP, ev).await.is_err() {
                             break; // the inner loop's recv will notice the dead socket
                         }
                     }
@@ -994,8 +1120,9 @@ pub async fn run(
                             pending_uploads.push(res);
                             continue;
                         }
-                        match res {
-                            BlobResult::Upload { outcome, ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, err_via_error, echo_img_sha } => {
+                        // Only Upload results are ever stashed (downloads/serves are
+                        // not re-advertised).
+                        if let BlobResult::Upload { outcome, ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, err_via_error, echo_img_sha } = res {
                                 dlog!("send", "re-advertising pending upload seq={} blob_id={} on new connection", ev.seq, ev.blob_id);
                                 if ws::send(&mut sock, protocol::T_CLIP, &ev).await.is_err() {
                                     dlog!("send", "re-advertise seq={}: ws::send FAILED — control channel down again", ev.seq);
@@ -1009,10 +1136,6 @@ pub async fn run(
                                     add_history(&hist, &ev.ts, hist_kind, "me", "out", &hist_preview, &hist_mime, hist_size, &ev.blob_id, &hist_name);
                                     emit.clip(emit_json);
                                 }
-                            }
-                            // Only Upload results are ever stashed (downloads/serves
-                            // are not re-advertised); ignore anything else defensively.
-                            _ => {}
                         }
                     }
                     if requeue_failed {
@@ -1744,8 +1867,18 @@ fn send_file_clip(
 fn park_sealed(data_dir: &Path, sha: &str, ct: &[u8]) -> Option<PathBuf> {
     let dir = data_dir.join("on-demand");
     std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let path = dir.join(format!("{sha}.{}", protocol::new_id()));
     std::fs::write(&path, ct).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Some(path)
 }
 
@@ -2189,9 +2322,13 @@ fn human(n: usize) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Record one history row. The row's `ts` is always the LOCAL time of the
+/// send/receive in RFC3339 UTC: callers used to pass the clip's own `ts`, which
+/// for inbound clips is the server's stamp in the server's zone, so a single list
+/// mixed `…Z` and `…+09:00` strings that neither sort nor display consistently.
 fn add_history(
     hist: &Arc<Mutex<History>>,
-    ts: &str,
+    _clip_ts: &str,
     kind: &str,
     origin: &str,
     dir: &str,
@@ -2201,8 +2338,9 @@ fn add_history(
     blob_id: &str,
     name: &str,
 ) -> i64 {
+    let ts = protocol::now_ts();
     if let Ok(h) = hist.lock() {
-        let id = h.add(ts, kind, origin, dir, preview, mime, size, blob_id, name).unwrap_or(-1);
+        let id = h.add(&ts, kind, origin, dir, preview, mime, size, blob_id, name).unwrap_or(-1);
         // Bounded history: cheap (indexed) and keeps `search`'s full scan bounded.
         let _ = h.prune(HISTORY_MAX_ROWS);
         id

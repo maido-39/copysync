@@ -77,17 +77,8 @@ fn agent_log_path() -> PathBuf {
 /// A coarse wall-clock "HH:MM:SS" stamp (no date crate). Enough to order events
 /// within a session.
 fn debug_stamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!(
-        "{:02}:{:02}:{:02}",
-        (secs / 3600) % 24,
-        (secs / 60) % 60,
-        secs % 60
-    )
+    // RFC3339 UTC, same as engine.log, so the two files line up.
+    copysync_core::engine::timestamp_rfc3339()
 }
 
 /// Append one timestamped line to `agent.log` when `COPYSYNC_DEBUG` is set.
@@ -165,8 +156,12 @@ fn config_path() -> PathBuf {
 /// upload the drained lines are re-buffered at the front (bounded) for retry.
 async fn telemetry_uploader() {
     let cfg_path = config_path();
+    // After the server refuses our token (401/403 — revoked device, retired
+    // token) retrying every 15s is just spam; back off for 5 minutes, like the
+    // engine does for its WebSocket.
+    let mut auth_penalty = std::time::Duration::ZERO;
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(15) + auth_penalty).await;
         let cfg = match Config::load(&cfg_path) {
             Ok(c) => c,
             Err(_) => continue, // not paired yet / unreadable — nothing to send to
@@ -191,9 +186,16 @@ async fn telemetry_uploader() {
         match copysync_core::telemetry::upload(&cfg.server_url, &cfg.token, pin, "agent", &batch)
             .await
         {
-            Ok(()) => {}
+            Ok(()) => auth_penalty = std::time::Duration::ZERO,
             Err(e) => {
-                dlog(&format!("telemetry upload failed (will retry): {e}"));
+                let msg = e.to_string();
+                if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                    auth_penalty = std::time::Duration::from_secs(300);
+                    dlog(&format!("telemetry upload rejected ({msg}); backing off 5 min"));
+                } else {
+                    auth_penalty = std::time::Duration::ZERO;
+                    dlog(&format!("telemetry upload failed (will retry): {e}"));
+                }
                 let mut b = telemetry_buf().lock().unwrap_or_else(|e| e.into_inner());
                 // Re-buffer at the front (preserving order), keeping the ring bounded.
                 for line in batch.into_iter().rev() {
@@ -317,10 +319,13 @@ impl Emitter for BroadcastEmitter {
         let _ = self.events.send(Event::Cliplog { msg });
     }
     fn notify(&self, title: &str, body: &str) {
-        let _ = notify_rust::Notification::new()
-            .summary(title)
-            .body(body)
-            .show();
+        // OS notifications are synchronous (WinRT toast / D-Bus round trip) and
+        // this runs on the engine actor: a stalled notification service (seen in
+        // disconnected RDP sessions) must not stall clip relaying. Fire-and-forget.
+        let (t, b) = (title.to_string(), body.to_string());
+        std::thread::spawn(move || {
+            let _ = notify_rust::Notification::new().summary(&t).body(&b).show();
+        });
         let _ = self.events.send(Event::Notify {
             title: title.to_string(),
             body: body.to_string(),
@@ -840,7 +845,10 @@ async fn serve(engine: Arc<Engine>) -> Result<()> {
                 .context("bind local socket")?
         }
         Err(e) => {
-            return Err(e).context("bind local socket (is another agent already running?)")
+            return Err(e).context(format!(
+                "bind local socket {} (another agent running? on Unix the path must stay under 108 bytes)",
+                socket_display()
+            ))
         }
     };
     #[cfg(unix)]
@@ -1046,6 +1054,28 @@ fn run_serve() -> Result<()> {
         })?;
         // Background telemetry uploader (default ON; opt-out via Config::telemetry).
         tokio::spawn(telemetry_uploader());
+        // Graceful stop on Ctrl-C / SIGTERM: remove the IPC socket file (Unix) so
+        // the next start does not have to go through stale-socket reclaim.
+        tokio::spawn(async {
+            #[cfg(unix)]
+            {
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            dlog("termination signal — shutting down");
+            tlog("info", "agent stopping on signal");
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(copysync_ipc::socket_path());
+            std::process::exit(0);
+        });
         let result = serve(engine).await;
         if let Err(e) = &result {
             dlog(&format!("serve exited with error: {e:#}"));

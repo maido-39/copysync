@@ -1047,6 +1047,12 @@ struct App {
     /// without a tray (no AppIndicator, etc.) doesn't retry + log 5×/s forever.
     tray_attempts: u8,
 
+    /// The interactive session is disconnected (RDP client gone): no one can see
+    /// the window and presenting frames into a detached session is where the
+    /// GPU/driver stalls came from. Checked at most every 2s.
+    session_paused: bool,
+    session_checked: Instant,
+
     /// Window hidden to the tray (`Visible(false)`). eframe keeps calling
     /// `update()` for a hidden window — it only sleeps when MINIMIZED — so we
     /// track this ourselves and skip all layout/painting while hidden.
@@ -1127,6 +1133,8 @@ impl App {
             bootstrapped: false,
             tray_attempts: 0,
             hidden: false,
+            session_paused: false,
+            session_checked: Instant::now() - Duration::from_secs(10),
         };
         // Stash any init warnings so they show up once recording is on / forced.
         for line in init_log {
@@ -1663,6 +1671,20 @@ impl eframe::App for App {
         // buffer swap ran 5×/s for weeks on a software rasterizer (RDP / WARP /
         // llvmpipe) for a window nobody can see.
         if self.hidden {
+            return;
+        }
+        // Disconnected RDP session: stop presenting (see field doc). Re-checked
+        // every 2s; the pumps above still run so events are not lost.
+        if self.session_checked.elapsed() >= Duration::from_secs(2) {
+            self.session_checked = Instant::now();
+            let disc = session_disconnected();
+            if disc != self.session_paused {
+                self.logline(true, if disc { "세션 연결 끊김 — 화면 갱신 일시 중단" } else { "세션 재연결 — 화면 갱신 재개" });
+                self.session_paused = disc;
+            }
+        }
+        if self.session_paused {
+            ctx.request_repaint_after(Duration::from_secs(2));
             return;
         }
 
@@ -2839,6 +2861,32 @@ fn install_fonts(ctx: &egui::Context) {
 /// The CopySync character icon for the title bar / taskbar (embedded PNG).
 fn app_icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()
+}
+
+/// Is this interactive session DISCONNECTED (an RDP session whose client went
+/// away)? Windows only; `false` elsewhere / on a console session.
+#[cfg(windows)]
+fn session_disconnected() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQuerySessionInformationW(server: *mut c_void, session: u32, class: u32, buf: *mut *mut c_void, len: *mut u32) -> i32;
+        fn WTSFreeMemory(p: *mut c_void);
+    }
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    // WTS_CURRENT_SERVER_HANDLE = null, WTS_CURRENT_SESSION = -1, WTSConnectState = 8
+    let ok = unsafe { WTSQuerySessionInformationW(std::ptr::null_mut(), 0xFFFF_FFFF, 8, &mut buf, &mut len) };
+    if ok == 0 || buf.is_null() || (len as usize) < 4 {
+        return false;
+    }
+    let state = unsafe { *(buf as *const u32) };
+    unsafe { WTSFreeMemory(buf) };
+    state == 4 // WTSDisconnected
+}
+#[cfg(not(windows))]
+fn session_disconnected() -> bool {
+    false
 }
 
 /// Hold a per-user local socket for the life of the process as the

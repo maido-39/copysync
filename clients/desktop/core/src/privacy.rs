@@ -81,7 +81,7 @@ fn luhn_ok(digits: &[u8]) -> bool {
         }
         sum += v;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 fn looks_like_url(t: &str) -> bool {
@@ -110,7 +110,7 @@ fn looks_like_path(t: &str) -> bool {
 /// user's normal copies.
 fn is_password_like(t: &str) -> bool {
     let n = t.chars().count();
-    if n < 8 || n > 64 || t.chars().any(char::is_whitespace) {
+    if !(8..=64).contains(&n) || t.chars().any(char::is_whitespace) {
         return false;
     }
     if looks_like_url(t) || looks_like_email(t) || looks_like_path(t) {

@@ -14,7 +14,7 @@ copysync-core = { path = "../core" }
 copysync-ipc = { path = "../ipc" }
 serde_json.workspace = true
 anyhow.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
 interprocess = { version = "2", features = ["tokio"] }
 futures-util = "0.3"
 dirs = "5"

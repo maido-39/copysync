@@ -364,6 +364,126 @@ pub fn set_html(html: &str, alt: &str) -> Result<()> {
     with_clipboard("set_html", |c| c.set_html(html.to_string(), Some(alt.to_string())))
 }
 
+// ---------------------------------------------------------------------------
+// Why reads can wedge the WHOLE machine's clipboard, and the guards against it.
+//
+// `GetClipboardData` on a delayed-rendered format sends `WM_RENDERFORMAT` to the
+// clipboard OWNER with a plain synchronous `SendMessage` — no timeout. If the
+// owner cannot answer, the call never returns, and because it runs inside our
+// `OpenClipboard`, every other application's copy/paste fails until it does.
+// The textbook case is an RDP session: the owner is `rdpclip.exe`, which renders
+// by fetching from the RDP client over the virtual channel; once the session is
+// disconnected (user walked away, network dropped) that channel is dead and the
+// render blocks indefinitely. Left running overnight this is exactly "the
+// clipboard died and the app hung". Nothing can release the clipboard from
+// another thread, so the defence is to NOT issue the read in the conditions
+// where it would wedge, and to run reads on a thread the message pump never
+// waits on (see engine::GuardedReader).
+#[cfg(windows)]
+mod winguard {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn GetClipboardOwner() -> *mut c_void;
+        pub fn IsHungAppWindow(hwnd: *mut c_void) -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        pub fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        pub fn CloseHandle(h: *mut c_void) -> i32;
+    }
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        pub fn WTSQuerySessionInformationW(server: *mut c_void, session: u32, class: u32, buf: *mut *mut c_void, len: *mut u32) -> i32;
+        pub fn WTSFreeMemory(p: *mut c_void);
+    }
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const WTS_CURRENT_SESSION: u32 = 0xFFFF_FFFF;
+    pub const WTS_CONNECT_STATE: u32 = 8; // WTSConnectState
+    pub const WTS_DISCONNECTED: u32 = 4; // WTSDisconnected
+}
+
+/// Is this interactive session currently DISCONNECTED (an RDP session whose
+/// client went away)? Nobody is copying, and the RDP clipboard owner cannot
+/// render — reading now is the classic way to wedge the clipboard. `false` on a
+/// console session / when the query fails.
+#[cfg(windows)]
+pub fn session_disconnected() -> bool {
+    use winguard::*;
+    let mut buf: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    let ok = unsafe { WTSQuerySessionInformationW(std::ptr::null_mut(), WTS_CURRENT_SESSION, WTS_CONNECT_STATE, &mut buf, &mut len) };
+    if ok == 0 || buf.is_null() || (len as usize) < std::mem::size_of::<u32>() {
+        return false;
+    }
+    let state = unsafe { *(buf as *const u32) };
+    unsafe { WTSFreeMemory(buf) };
+    state == WTS_DISCONNECTED
+}
+#[cfg(not(windows))]
+pub fn session_disconnected() -> bool {
+    false
+}
+
+/// Executable name of the clipboard owner's process, for diagnostics.
+#[cfg(windows)]
+pub fn owner_name() -> Option<String> {
+    use winguard::*;
+    let hwnd = unsafe { GetClipboardOwner() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return None;
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return Some(format!("pid {pid}"));
+    }
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) };
+    unsafe { CloseHandle(h) };
+    if ok == 0 {
+        return Some(format!("pid {pid}"));
+    }
+    let full = String::from_utf16_lossy(&buf[..n as usize]);
+    Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+}
+#[cfg(not(windows))]
+pub fn owner_name() -> Option<String> {
+    None
+}
+
+/// Why a read must NOT be attempted right now, or `None` if it is safe enough.
+/// (A hung owner is detected only after it has stopped pumping messages for
+/// ~5s, so the first read into a freshly-wedged owner can still block — that is
+/// what the guarded reader thread is for.)
+#[cfg(windows)]
+pub fn read_blocked() -> Option<String> {
+    use winguard::*;
+    if session_disconnected() {
+        return Some("세션 연결 끊김(RDP) — 클립보드 소유 앱이 렌더링할 수 없음".to_string());
+    }
+    let hwnd = unsafe { GetClipboardOwner() };
+    if !hwnd.is_null() && unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return Some(format!(
+            "클립보드 소유 앱({})이 응답하지 않음",
+            owner_name().unwrap_or_else(|| "알 수 없음".into())
+        ));
+    }
+    None
+}
+#[cfg(not(windows))]
+pub fn read_blocked() -> Option<String> {
+    None
+}
+
 /// Encode a raw RGBA clipboard image to PNG bytes (for the blob channel).
 /// Pure CPU — no display needed, so it is unit-testable headlessly.
 pub fn encode_png(img: &Image) -> Result<Vec<u8>> {

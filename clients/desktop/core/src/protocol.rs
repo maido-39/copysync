@@ -137,16 +137,13 @@ pub struct Presence {
 
 /// Recipient selector: the JSON string `"all"` or an array of device ids.
 #[derive(Clone, Debug)]
+#[derive(Default)]
 pub enum Targets {
+    #[default]
     All,
     Devices(Vec<String>),
 }
 
-impl Default for Targets {
-    fn default() -> Self {
-        Targets::All
-    }
-}
 
 impl Serialize for Targets {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
