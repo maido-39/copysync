@@ -75,6 +75,7 @@ import com.copysync.android.data.HistoryDb
 import com.copysync.android.data.Secrets
 import com.copysync.android.data.Settings
 import com.copysync.android.net.MdnsDiscovery
+import com.copysync.android.net.Privacy
 import com.copysync.android.net.claimAndStore
 import com.copysync.android.net.parsePairQr
 import com.journeyapps.barcodescanner.ScanContract
@@ -100,6 +101,7 @@ internal fun SettingsTab() {
     var excludeSens by remember { mutableStateOf(settings.excludeSensitive) }
     var keepAwake by remember { mutableStateOf(settings.keepAwake) }
     var autoClear by remember { mutableStateOf(settings.autoClearSeconds) }
+    var customPatterns by remember { mutableStateOf(settings.customPatternsRaw) }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -153,6 +155,20 @@ internal fun SettingsTab() {
                     Switch(checked = excludeSens, onCheckedChange = { excludeSens = it; settings.excludeSensitive = it })
                 }
                 Text("비밀번호·카드·키 등으로 추정되는 클립은 다른 기기로 보내지 않습니다.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val invalidPattern = remember(customPatterns) { Privacy.firstInvalidCustom(customPatterns) }
+                OutlinedTextField(
+                    value = customPatterns,
+                    onValueChange = { customPatterns = it; settings.customPatternsRaw = it },
+                    label = { Text("민감 패턴(정규식, 한 줄에 하나)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2, maxLines = 6,
+                    isError = invalidPattern != null,
+                    supportingText = {
+                        val inv = invalidPattern
+                        if (inv != null) Text("잘못된 정규식 \"${inv.first}\": ${inv.second}", color = MaterialTheme.colorScheme.error)
+                        else Text("일치하는 클립은 민감으로 취급됩니다. 잘못된 줄은 무시됩니다. 예: (?i)api[_-]?key")
+                    },
+                )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("받은 항목 민감 표시", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = sensitive, onCheckedChange = { sensitive = it; settings.sensitiveMark = it })

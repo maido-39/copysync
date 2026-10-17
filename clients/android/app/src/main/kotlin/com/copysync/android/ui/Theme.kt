@@ -1,6 +1,7 @@
 package com.copysync.android.ui
 
 import android.content.Context
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -180,7 +181,7 @@ private fun rememberBgBitmap(path: String?): ImageBitmap? {
     val state by produceState(initialValue = cached, path) {
         if (value == null && !path.isNullOrEmpty()) {
             val b = withContext(Dispatchers.IO) {
-                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+                runCatching { decodeBgBounded(path)?.asImageBitmap() }.getOrNull()
             }
             BgBitmapCache.path = path
             BgBitmapCache.bmp = b
@@ -188,6 +189,31 @@ private fun rememberBgBitmap(path: String?): ImageBitmap? {
         }
     }
     return state
+}
+
+/**
+ * Decode the wallpaper file bounded to ~2x the screen in each dimension
+ * (A-M10). `saveBgImage` already shrinks picked photos to 1600 px, but the
+ * stored path may predate that or point at a file we did not write, and a
+ * full-size 12 MP ARGB decode is ~48 MB — an OOM risk that recurs after every
+ * process death. Bounds-decode, subsample, and use RGB_565 for opaque sources
+ * (halves memory; a photo wallpaper never needs alpha).
+ */
+private fun decodeBgBounded(path: String): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val dm = Resources.getSystem().displayMetrics
+    val maxW = maxOf(dm.widthPixels, 1) * 2
+    val maxH = maxOf(dm.heightPixels, 1) * 2
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= maxW || bounds.outHeight / (sample * 2) >= maxH) sample *= 2
+    val hasAlpha = bounds.outMimeType?.let { it.contains("png") || it.contains("gif") || it.contains("webp") } ?: false
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        if (!hasAlpha) inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    return BitmapFactory.decodeFile(path, opts)
 }
 
 @Composable

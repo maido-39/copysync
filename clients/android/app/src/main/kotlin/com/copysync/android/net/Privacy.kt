@@ -16,6 +16,24 @@ object Privacy {
         CUSTOM("custom pattern"),
     }
 
+    /**
+     * Parse the user's "one regex per line" setting into compiled patterns.
+     * Blank lines and lines that fail to compile are skipped (never throws) —
+     * mirrors Go `privacy.CompilePatterns` / desktop `Config.custom_patterns`.
+     */
+    fun compileCustom(raw: String): List<Regex> =
+        raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }
+            .mapNotNull { line -> runCatching { Regex(line) }.getOrNull() }
+            .toList()
+
+    /** First invalid line of the setting as (line, error message), or null when all compile. */
+    fun firstInvalidCustom(raw: String): Pair<String, String>? {
+        for (line in raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }) {
+            runCatching { Regex(line) }.exceptionOrNull()?.let { return line to (it.message ?: "invalid regex") }
+        }
+        return null
+    }
+
     fun classify(text: String, custom: List<Regex> = emptyList()): Sensitivity? {
         val t = text.trim()
         if (t.isEmpty()) return null

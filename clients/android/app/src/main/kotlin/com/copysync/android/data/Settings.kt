@@ -51,6 +51,17 @@ class Settings(context: Context) {
         get() = prefs.getInt(KEY_AUTOCLEAR, 0)
         set(v) = prefs.edit().putInt(KEY_AUTOCLEAR, v).apply()
 
+    /** User regexes for the privacy filter, one per line (parity with desktop
+     *  `custom_patterns` / server `privacy.CompilePatterns`). Stored verbatim so
+     *  the editor round-trips; invalid lines are skipped at compile time. */
+    var customPatternsRaw: String
+        get() = prefs.getString(KEY_CUSTOM_PATTERNS, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_CUSTOM_PATTERNS, v).apply()
+
+    var customPatterns: List<String>
+        get() = customPatternsRaw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        set(v) { customPatternsRaw = v.joinToString("\n") }
+
     /** "상세 디버깅": persist every event (ms+thread+tag) to the rotating log file. */
     var verboseDebug: Boolean
         get() = prefs.getBoolean(KEY_VERBOSE, false)
@@ -126,6 +137,7 @@ class Settings(context: Context) {
         const val KEY_SENS = "sensitiveMark"
         const val KEY_EXCLUDE = "excludeSensitive"
         const val KEY_AUTOCLEAR = "autoClearSeconds"
+        const val KEY_CUSTOM_PATTERNS = "customPatterns"
         const val KEY_VERBOSE = "verboseDebug"
         const val KEY_BATT_ASKED = "batteryOptAsked"
         const val KEY_NEEDS_REPAIR = "needsRepair"

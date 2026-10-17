@@ -405,12 +405,20 @@ class SyncService : Service() {
         capture = ClipboardCaptureEngine(this) { onCaptured(it) }.also { it.start() }
     }
 
+    /** User privacy regexes (I-M3), recompiled only when the stored setting text changes. */
+    @Volatile private var customCache: Pair<String, List<Regex>>? = null
+    private fun customPatterns(): List<Regex> {
+        val raw = settings.customPatternsRaw
+        customCache?.let { if (it.first == raw) return it.second }
+        return Privacy.compileCustom(raw).also { customCache = raw to it }
+    }
+
     private fun onCaptured(c: Captured) {
         // Sensitive-filter FIRST, on capture, so a filtered clip is never persisted
         // to history nor enqueued into the retry queue. Non-sensitive clips proceed
         // to sendCaptured (which enqueues on failure/offline).
         if (c is Captured.Text && settings.excludeSensitive) {
-            val sens = Privacy.classify(c.text)
+            val sens = Privacy.classify(c.text, customPatterns())
             if (sens != null) {
                 SyncState.lastEvent.value = "🔒 민감(${sens.label}) — 동기화 안 함"
                 SyncState.blockedToast.value =
@@ -895,7 +903,7 @@ class SyncService : Service() {
                                 sha = ev.sha256.ifEmpty { sha256Hex(text) }, enc = ev.enc != null,
                             ),
                         )
-                        val sensitive = Privacy.classify(text) != null
+                        val sensitive = Privacy.classify(text, customPatterns()) != null
                         if (sensitive) {
                             // Received password-like clip: purge from history after a short TTL.
                             scope.launch { delay(45_000L); runCatching { dao.deleteByClipId(ev.id) } }
