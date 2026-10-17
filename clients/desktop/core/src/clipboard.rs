@@ -545,6 +545,19 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image> {
 
 #[cfg(test)]
 mod tests {
+    /// The real WTS session query (no override): on a console / Wine session it
+    /// must answer "connected" and `read_blocked` must stay quiet. Runs on the
+    /// Windows build (natively or under Wine) — exercises the actual
+    /// WTSQuerySessionInformationW call path (buffer, state decode, free).
+    #[cfg(windows)]
+    #[test]
+    fn wts_session_query_reports_connected_on_console() {
+        super::simulate_session_disconnected(None);
+        assert!(!super::session_disconnected());
+        let blocked = super::read_blocked();
+        assert!(blocked.is_none(), "unexpected block reason: {blocked:?}");
+    }
+
     use super::*;
 
     #[test]
