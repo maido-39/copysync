@@ -279,9 +279,13 @@ enum BlobResult {
         hold: Hold,
         hist_kind: &'static str,
         hist_name: String,
+        /// History preview (the file name, or the cached PNG path for an image).
+        hist_preview: String,
         hist_mime: String,
         hist_size: i64,
         emit_json: serde_json::Value,
+        /// Image echo-dedup hash, remembered once the advertisement went out.
+        echo_img_sha: Option<String>,
     },
     /// An outbound upload finished. On success the loop emits the already-built
     /// `T_CLIP` frame; on failure it surfaces the error and emits nothing.
@@ -1396,15 +1400,15 @@ pub async fn run(
                         // alongside ws::recv is exactly what keeps the read half live
                         // (pongs flow) while a transfer is in flight.
                         Some(res) = blob_rx.recv() => match res {
-                            BlobResult::Advertise { ev, hold, hist_kind, hist_name, hist_mime, hist_size, emit_json } => {
+                            BlobResult::Advertise { ev, hold, hist_kind, hist_name, hist_preview, hist_mime, hist_size, emit_json, echo_img_sha } => {
                                 // Same content re-advertised while the earlier hold is
                                 // still waiting: keep the old hold (dropping the new one
                                 // removes only its own uniquely-named file).
                                 a.hold(ev.blob_id.clone(), hold);
                                 dlog!("send", "file seq={} name={} blob_id={} advertised on-demand → control channel", ev.seq, hist_name, ev.blob_id);
                                 let res = BlobResult::Upload {
-                                    outcome: Ok(()), ev, hist_kind, hist_preview: hist_name.clone(), hist_mime, hist_size, hist_name,
-                                    emit_json, err_via_error: false, echo_img_sha: None,
+                                    outcome: Ok(()), ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name,
+                                    emit_json, err_via_error: false, echo_img_sha,
                                 };
                                 let BlobResult::Upload { ev, .. } = &res else { unreachable!() };
                                 if ws::send(&mut sock, protocol::T_CLIP, ev).await.is_err() {
@@ -1702,7 +1706,7 @@ fn spawn_image_clip(&mut self, img: Image, echo_sha: String) {
     let seq_no = self.next_seq();
     let key = self.key.clone();
     let targets = self.targets();
-    let blob_cap = self.limits.blob_cap;
+    let (blob_cap, threshold) = (self.limits.blob_cap, self.limits.on_demand_threshold);
     let data_dir = self.state.data_dir.clone();
     let (client, base, token) = self.blob_auth(&self.http);
     let tx = self.blob_tx.clone();
@@ -1711,12 +1715,13 @@ fn spawn_image_clip(&mut self, img: Image, echo_sha: String) {
         // PNG encode (hundreds of ms for a 4K screenshot) + E2E seal + disk cache
         // ran on the actor before, starving ws::recv of pongs. Now on a worker.
         let e2e_on = key.is_some();
+        let cache_dir = data_dir.clone();
         let prepared = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, String, Option<EncMeta>), String> {
             let png = clipboard::encode_png(&img).map_err(|e| format!("이미지 PNG 인코딩 실패 — 전송 안 함: {e}"))?;
             if blob_cap > 0 && png.len() as i64 > blob_cap {
                 return Err(format!("이미지가 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, png.len() >> 20));
             }
-            let preview = cache_outbound_image(&data_dir, &png).unwrap_or_else(|| "(클립보드 이미지)".into());
+            let preview = cache_outbound_image(&cache_dir, &png).unwrap_or_else(|| "(클립보드 이미지)".into());
             let png_len = png.len() as i64;
             // The AEAD format depends on the encoded size (chunked above CHUNKED_MIN).
             let alg = e2e::alg_for(png.len() as u64);
@@ -1754,6 +1759,25 @@ fn spawn_image_clip(&mut self, img: Image, echo_sha: String) {
             enc: enc_meta,
             ..Default::default()
         };
+        // I-M4: an image over the server's on-demand threshold is ADVERTISED like a
+        // large file instead of uploaded eagerly — the same rule every other blob
+        // follows, so a 40 MB screenshot no longer forces every peer to download
+        // (and auto-apply) it; recipients pull it when they want it.
+        if threshold > 0 && png_len > threshold {
+            let sha = ev.sha256.clone();
+            let hold = match park_sealed(&data_dir, &sha, &payload) {
+                Some(path) => Hold::SealedFile(path),
+                None => Hold::Sealed(payload),
+            };
+            let ev = ClipEvent { on_demand: true, ..ev };
+            let emit_json = serde_json::json!({"direction":"out","kind":"image","name":"clipboard.png","size":png_len,"onDemand":true});
+            dlog!("blob", "image {png_len}B > on-demand threshold {threshold}B → advertised on demand (e2e={e2e_on}) seq={seq_no}");
+            let _ = tx.send(BlobResult::Advertise {
+                ev, hold, hist_kind: "image", hist_name: "clipboard.png".into(), hist_preview: preview,
+                hist_mime: "image/png".into(), hist_size: png_len, emit_json, echo_img_sha: Some(echo_sha),
+            });
+            return;
+        }
         let emit_json = serde_json::json!({"direction":"out","kind":"image","name":"clipboard.png","size":png_len});
         dlog!("blob", "image upload: {}B payload (e2e={e2e_on}) seq={seq_no}", payload.len());
         let outcome = match blob::put_blob(&client, &base, &token, payload).await {
@@ -1875,7 +1899,8 @@ fn send_file_clip(&mut self, path: &str) {
                 ..Default::default()
             };
             let _ = tx.send(BlobResult::Advertise {
-                ev, hold, hist_kind: kind, hist_name: name, hist_mime: mime, hist_size: size, emit_json,
+                ev, hold, hist_kind: kind, hist_preview: name.clone(), hist_name: name, hist_mime: mime, hist_size: size, emit_json,
+                echo_img_sha: None,
             });
         });
     } else {
