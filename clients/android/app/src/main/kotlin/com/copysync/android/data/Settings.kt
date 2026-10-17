@@ -75,6 +75,14 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_POOL, null)
         set(v) = prefs.edit().putString(KEY_POOL, v).apply()
 
+    /** Hold a CPU wake lock + high-perf Wi-Fi lock for the whole service lifetime
+     *  so the socket survives the screen being off. Costs battery; with the
+     *  battery-optimization exemption and OkHttp's 20 s ping many devices stay
+     *  connected without it. Default ON (previous behaviour). */
+    var keepAwake: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_AWAKE, true)
+        set(v) = prefs.edit().putBoolean(KEY_KEEP_AWAKE, v).apply()
+
     // ---- theme / appearance ----
     var themeMode: String
         get() = prefs.getString(KEY_THEME, "system") ?: "system"
@@ -122,6 +130,7 @@ class Settings(context: Context) {
         const val KEY_BATT_ASKED = "batteryOptAsked"
         const val KEY_NEEDS_REPAIR = "needsRepair"
         const val KEY_POOL = "pool"
+        const val KEY_KEEP_AWAKE = "keepAwake"
         const val KEY_THEME = "themeMode"
         const val KEY_BG = "bgImagePath"
         const val KEY_BRIGHT = "bgBrightness"

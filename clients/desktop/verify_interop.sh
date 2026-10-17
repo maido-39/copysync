@@ -108,4 +108,43 @@ grep -q "CLIP text bold-fallback-text" "$W/recvE.log" && pass "plain-text fallba
 grep -q "html: <b>CSHTML</b> rich text" "$W/recvE.log" && pass "HTML variant decrypted end-to-end (server relays it opaquely)" || { fail "no html variant"; sed 's/^/    /' "$W/recvE.log"; }
 
 echo
+
+echo
+echo "=== TEST F: chunked AEAD — large E2E files both ways (aes-256-gcm-chunked, streamed) ==="
+# > 4 MiB ⇒ senders switch to the chunked framing; receivers dispatch on enc.alg.
+head -c $((6*1024*1024)) /dev/urandom > "$W/big.bin"
+ORIG_F=$(sha256sum "$W/big.bin" | cut -d' ' -f1)
+"$CTL" watch --config "$W/goctl.json" --save-dir "$W/recvF" >"$W/watchF.log" 2>&1 &
+WPID=$!; napp 2
+"$INTEROP" sendfile "$W/rustdev.json" "$W/big.bin" >"$W/sendF.log" 2>&1
+napp 5; kill $WPID 2>/dev/null; wait $WPID 2>/dev/null || true
+SAVED=$(ls -S "$W"/recvF/*.blob 2>/dev/null | head -1)
+if [ -n "$SAVED" ] && [ "$(sha256sum "$SAVED" | cut -d' ' -f1)" = "$ORIG_F" ]; then
+  pass "copyctl recovered the 6 MiB chunked file (sha match)"
+else
+  fail "chunked Rust→copyctl"; sed 's/^/    /' "$W/sendF.log" "$W/watchF.log" | tail -8
+fi
+# Zero-knowledge + framing: stored blob = 12-byte header + 6 MiB + one 16-byte tag per 1 MiB chunk.
+EXP=$((12 + 6*1024*1024 + 6*16))
+STORED=$(find "$W/data" -type f -path '*blobs*' -size +6000000c | head -1)
+if [ -n "$STORED" ] && [ "$(stat -c%s "$STORED")" -eq "$EXP" ]; then
+  pass "server stored chunked ciphertext ($EXP bytes = 12 + 6 MiB + 6×16 tags)"
+else
+  fail "stored chunked size $(stat -c%s "$STORED" 2>/dev/null) != $EXP"
+fi
+# 4.5 MiB: over CHUNKED_MIN (chunked framing) but under the 5 MiB on-demand
+# threshold, so copyctl uploads eagerly and `send` returns (on demand it would
+# block serving the file). `timeout` guards the step either way.
+head -c $((9*512*1024+7)) /dev/urandom > "$W/big2.bin"
+ORIG_G=$(sha256sum "$W/big2.bin" | cut -d' ' -f1)
+"$INTEROP" recv "$W/rustdev.json" 12 >"$W/recvG.log" 2>&1 &
+RPID=$!; napp 2
+timeout 60 "$CTL" send --file "$W/big2.bin" --config "$W/goctl.json" >"$W/sendG.log" 2>&1
+napp 5; wait $RPID 2>/dev/null || true
+if grep -q "sha_in=$ORIG_G" "$W/recvG.log"; then
+  pass "Rust decrypted copyctl's 4.5 MiB chunked file (sha match)"
+else
+  fail "chunked copyctl→Rust"; sed 's/^/    /' "$W/sendG.log" "$W/recvG.log" | tail -8
+fi
+
 if [ "$FAILED" = 0 ]; then echo "ALL INTEROP TESTS PASSED ✓"; else echo "SOME TESTS FAILED ✗"; exit 1; fi

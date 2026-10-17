@@ -34,7 +34,9 @@ async fn main() -> Result<()> {
             let out = arg(&args, 4)?;
             let e2e_pass = args.get(5).map(|s| s.as_str()).unwrap_or("");
             let pin = args.get(6).map(|s| s.as_str()).unwrap_or("");
-            let cfg = pairing::claim(server, pin, otp, name, e2e_pass).await?;
+            // Test tooling: a pin may be omitted, so pin-less pairing explicitly opts into
+            // trust-on-first-use (the hardened claim() refuses it otherwise).
+            let cfg = pairing::claim(server, pin, otp, name, e2e_pass, pin.is_empty()).await?;
             cfg.save(out)?;
             println!(
                 "paired device_id={} server_id={} e2e={}",
@@ -54,7 +56,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn arg<'a>(args: &'a [String], i: usize) -> Result<&'a str> {
+fn arg(args: &[String], i: usize) -> Result<&str> {
     args.get(i)
         .map(|s| s.as_str())
         .ok_or_else(|| anyhow!("missing argument #{i}"))
@@ -84,8 +86,10 @@ async fn send_file(config: &str, path: &str) -> Result<()> {
     let pin = cfg.pin_bytes()?;
     let content = std::fs::read(path)?;
     let key = cfg.e2e_key();
+    // Same framing rule as the engine: chunked AEAD above CHUNKED_MIN.
+    let alg = e2e::alg_for(content.len() as u64);
     let payload = match &key {
-        Some((k, _)) => e2e::seal(k, &content)?,
+        Some((k, _)) => e2e::seal_any(k, alg, &content)?,
         None => content.clone(),
     };
     let http = pinning::http_client(pin);
@@ -103,7 +107,7 @@ async fn send_file(config: &str, path: &str) -> Result<()> {
         sha256: hex::encode(Sha256::digest(&payload)),
         targets: Targets::All,
         enc: key.as_ref().map(|(_, kid)| EncMeta {
-            alg: e2e::ALG.into(),
+            alg: alg.into(),
             key_id: kid.clone(),
             nonce: String::new(),
         }),
@@ -184,11 +188,11 @@ fn decrypt_text(ev: &ClipEvent, key: &Option<(Vec<u8>, String)>) -> Result<Strin
 }
 
 fn decrypt_bytes(ev: &ClipEvent, data: Vec<u8>, key: &Option<(Vec<u8>, String)>) -> Result<Vec<u8>> {
-    if ev.enc.is_none() {
+    let Some(meta) = &ev.enc else {
         return Ok(data);
-    }
+    };
     match key {
-        Some((k, _)) => e2e::open(k, &data),
+        Some((k, _)) => e2e::open_any(k, &meta.alg, &data),
         None => Ok(data),
     }
 }

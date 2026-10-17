@@ -180,8 +180,7 @@ class SyncService : Service() {
     // Doze hardening: a CPU partial wakelock + a high-perf Wi-Fi lock keep the
     // persistent socket alive while the screen is off. Held for the service
     // lifetime; both released in onDestroy.
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    private val locks = PowerLocks(this)
 
     /** Coarse network type for the verbose log (wifi / cellular / ethernet / none). */
     private fun networkType(): String {
@@ -309,35 +308,9 @@ class SyncService : Service() {
     }
 
     /** Acquire a PARTIAL_WAKE_LOCK + a high-perf Wi-Fi lock for the service lifetime. */
-    private fun acquireLocks() {
-        runCatching {
-            val pm = getSystemService(PowerManager::class.java)
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "copysync:sync").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-            DebugLog.v("wakelock") { "PARTIAL_WAKE_LOCK acquired (copysync:sync)" }
-        }.onFailure { DebugLog.e("wakelock", "wakelock acquire failed", it) }
-        runCatching {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            @Suppress("DEPRECATION")
-            val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            wifiLock = wm.createWifiLock(mode, "copysync:wifi").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-            DebugLog.v("wakelock") { "WifiLock acquired (mode=$mode)" }
-        }.onFailure { DebugLog.e("wakelock", "WifiLock acquire failed", it) }
-    }
+    private fun acquireLocks() = locks.acquire(settings.keepAwake)
 
-    private fun releaseLocks() {
-        runCatching { if (wakeLock?.isHeld == true) { wakeLock?.release(); DebugLog.v("wakelock") { "PARTIAL_WAKE_LOCK released" } } }
-            .onFailure { DebugLog.e("wakelock", "wakelock release failed", it) }
-        runCatching { if (wifiLock?.isHeld == true) { wifiLock?.release(); DebugLog.v("wakelock") { "WifiLock released" } } }
-            .onFailure { DebugLog.e("wakelock", "WifiLock release failed", it) }
-        wakeLock = null
-        wifiLock = null
-    }
+    private fun releaseLocks() = locks.release()
 
     /**
      * On the first paired run, prompt the user to exempt CopySync from battery
@@ -386,6 +359,9 @@ class SyncService : Service() {
             key = null
             kid = ""
             DebugLog.i("restart requested — re-deriving E2E key + reconnecting")
+            // Also re-apply the power-lock preference (keepAwake toggle).
+            releaseLocks()
+            acquireLocks()
             forceReconnect("restart")
         }
         if (intent?.action == ACTION_SHARE_FILE) {
@@ -567,37 +543,60 @@ class SyncService : Service() {
                             }
                         }
                         if (k != null) {
-                            // E2E: seal to ciphertext; address + advertise by the ciphertext hash.
-                            val ct = E2eCrypto.seal(k, c.file.readBytes())
-                            val ctSha = sha256Hex(ct)
+                            // E2E: seal to a ciphertext FILE (hashing as it is written) and
+                            // address + advertise by the ciphertext hash. Above CHUNKED_MIN the
+                            // chunked AEAD streams the source, so a large file is never
+                            // resident in memory (it used to be read whole, then sealed whole).
+                            val alg = E2eCrypto.algFor(c.size)
+                            val tmp = File(ClipCache.srcDir(this), "sealing-${UUID.randomUUID()}")
+                            val ctSha = runCatching {
+                                val md = java.security.MessageDigest.getInstance("SHA-256")
+                                java.security.DigestOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(tmp)), md).use { out ->
+                                    if (alg == E2eCrypto.ALG_CHUNKED) {
+                                        java.io.BufferedInputStream(java.io.FileInputStream(c.file)).use { E2eCrypto.sealStream(k, it, out) }
+                                    } else {
+                                        out.write(E2eCrypto.seal(k, c.file.readBytes()))
+                                    }
+                                }
+                                md.digest().joinToString("") { "%02x".format(it) }
+                            }.getOrElse {
+                                tmp.delete()
+                                DebugLog.w("e2e seal failed for '${c.name}': ${it.message}")
+                                return
+                            }
+                            val ctFile = File(ClipCache.srcDir(this), ctSha)
+                            if (!tmp.renameTo(ctFile)) { tmp.copyTo(ctFile, overwrite = true); tmp.delete() }
+                            ClipCache.pruneSrc(this)
                             val blobId = "sha256:$ctSha"
                             stashThumb(blobId)
-                            val em = EncMeta("aes-256-gcm", kid)
+                            val em = EncMeta(alg, kid)
                             // The clip frame's send result was ignored before: a socket that
                             // dropped right after the blob upload lost the clip, deleted the
                             // source, and still recorded "sent" in history.
                             if (threshold > 0 && c.size > threshold) {
-                                runCatching { File(ClipCache.srcDir(this), ctSha).writeBytes(ct); ClipCache.pruneSrc(this) }
+                                // On demand: the ciphertext file stays parked in clip-src and is
+                                // streamed by putFile when the server's blob_request arrives.
                                 if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))) {
                                     enqueueOutbound(c, "on-demand advertise not sent")
                                     return
                                 }
                             } else {
-                                DebugLog.v("blob") { "put attempt (e2e ciphertext, ${ct.size} bytes, $blobId)" }
-                                val r = runCatching { b.put(ct) }
+                                DebugLog.v("blob") { "putFile attempt (e2e ciphertext, alg=$alg, ${ctFile.length()} bytes, $blobId)" }
+                                val r = runCatching { b.putFile(ctFile, "application/octet-stream", blobId) }
                                 if (r.isFailure) {
-                                    DebugLog.w("e2e blob.put failed for '${c.name}' (${c.size} bytes, $blobId) — queuing for retry: ${r.exceptionOrNull()?.message}")
+                                    DebugLog.w("e2e blob.putFile failed for '${c.name}' (${c.size} bytes, $blobId) — queuing for retry: ${r.exceptionOrNull()?.message}")
                                     enqueueOutbound(c, "e2e blob.put failed")
                                     return
                                 }
-                                DebugLog.v("blob") { "put result OK (e2e $blobId)" }
+                                DebugLog.v("blob") { "putFile result OK (e2e $blobId)" }
                                 if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))) {
                                     enqueueOutbound(c, "clip frame not sent after e2e upload")
                                     return
                                 }
+                                ctFile.delete() // eager: uploaded, nothing left to serve
                             }
                             c.file.delete()
-                            dao.insert(fileEntity(UUID.randomUUID().toString(), "out", dev, ctSha, kind, blobId, c.name, c.size, c.mime, enc = true))
+                            dao.insert(fileEntity(UUID.randomUUID().toString(), "out", dev, ctSha, kind, blobId, c.name, c.size, c.mime, enc = true, encAlg = alg))
                             SyncState.lastEvent.value = "↑ ${c.name} (e2e ${c.size / 1024}KB)"
                             DebugLog.i("sent e2e ${c.name} ${c.size} bytes ($blobId)")
                         } else {
@@ -639,10 +638,12 @@ class SyncService : Service() {
     private fun fileEntity(
         clipId: String, dir: String, origin: String, sha: String,
         kind: String, blobId: String, name: String, size: Long, mime: String, enc: Boolean = false,
+        encAlg: String = "",
     ) = ClipEntity(
         clipId = clipId, ts = System.currentTimeMillis(), direction = dir, origin = origin,
         text = HistoryCrypto.seal(this@SyncService, "($kind) $name"), sha = sha, kind = kind,
         blobId = blobId, name = HistoryCrypto.seal(this@SyncService, name), sizeBytes = size, mime = mime, enc = enc,
+        encAlg = encAlg,
     )
 
     private fun startConnectLoop() {
@@ -936,7 +937,7 @@ class SyncService : Service() {
                         var data = runCatching { fetcher?.get(ev.blobId!!) }.getOrNull()
                         if (data != null && ev.enc != null) {
                             val k = key
-                            data = if (k != null) runCatching { E2eCrypto.open(k, data!!) }.getOrNull() else null
+                            data = if (k != null) runCatching { E2eCrypto.openAny(k, ev.enc!!.alg, data!!) }.getOrNull() else null
                         }
                         val ext = imageMime.substringAfter('/').substringBefore(';').ifEmpty { "img" }
                         val nm = ev.name ?: "image.$ext"
@@ -948,18 +949,18 @@ class SyncService : Service() {
                             if (!ev.onDemand) {
                                 capture?.applyInboundImage(data!!, nm, settings.sensitiveMark)
                                 scheduleAutoClear(sha256Hex(data!!))
-                                dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { sha256Hex(data!!) }, "image", ev.blobId!!, nm, data!!.size.toLong(), imageMime, enc = ev.enc != null))
+                                dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { sha256Hex(data!!) }, "image", ev.blobId!!, nm, data!!.size.toLong(), imageMime, enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
                                 Notifications.notifyClip(this, ev.originDeviceId, "🖼 $nm", data)
                             } else {
                                 // on-demand: thumbnail is cached, but let the user save it explicitly
-                                dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, "image", ev.blobId!!, nm, ev.size, imageMime, enc = ev.enc != null))
-                                Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, imageMime, ev.enc != null, data)
+                                dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, "image", ev.blobId!!, nm, ev.size, imageMime, enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
+                                Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, imageMime, ev.enc != null, ev.enc?.alg.orEmpty(), data)
                             }
                             SyncState.lastEvent.value = "↓ image ${data!!.size / 1024}KB"
                             DebugLog.i("received image ${data!!.size} bytes (onDemand=${ev.onDemand}, e2e=${ev.enc != null})")
                         } else {
-                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, "image", ev.blobId!!, nm, ev.size, imageMime, enc = ev.enc != null))
-                            Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, imageMime, ev.enc != null)
+                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, "image", ev.blobId!!, nm, ev.size, imageMime, enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
+                            Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, imageMime, ev.enc != null, ev.enc?.alg.orEmpty())
                             DebugLog.w("inbound image: fetch/decrypt failed for ${ev.blobId}")
                         }
                     }
@@ -970,7 +971,7 @@ class SyncService : Service() {
                         var data = runCatching { blob?.get(ev.blobId!!) }.getOrNull()
                         if (data != null && ev.enc != null) {
                             val k = key
-                            data = if (k != null) runCatching { E2eCrypto.open(k, data!!) }.getOrNull() else null
+                            data = if (k != null) runCatching { E2eCrypto.openAny(k, ev.enc!!.alg, data!!) }.getOrNull() else null
                         }
                         val nm = ev.name ?: "file"
                         val kind = if (imageMime != null) "image" else "file"
@@ -978,13 +979,13 @@ class SyncService : Service() {
                             runCatching { File(ClipCache.srcDir(this), ev.blobId!!.removePrefix("sha256:")).writeBytes(data!!); ClipCache.pruneSrc(this) }
                             capture?.applyInboundFile(data!!, nm, settings.sensitiveMark)
                             scheduleAutoClear(sha256Hex(data!!))
-                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { sha256Hex(data!!) }, kind, ev.blobId!!, nm, data!!.size.toLong(), ev.mime.firstOrNull() ?: "", enc = ev.enc != null))
+                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { sha256Hex(data!!) }, kind, ev.blobId!!, nm, data!!.size.toLong(), ev.mime.firstOrNull() ?: "", enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
                             Notifications.notifyClip(this, ev.originDeviceId, "📎 $nm", if (imageMime != null) data else null)
                             SyncState.lastEvent.value = "↓ $nm → 클립보드"
                             DebugLog.i("received file → clipboard: $nm (${data!!.size} bytes, e2e=${ev.enc != null})")
                         } else {
-                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, ev.blobId!!, nm, ev.size, ev.mime.firstOrNull() ?: "", enc = ev.enc != null))
-                            Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, ev.mime.firstOrNull() ?: "*/*", ev.enc != null)
+                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, ev.blobId!!, nm, ev.size, ev.mime.firstOrNull() ?: "", enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
+                            Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, ev.mime.firstOrNull() ?: "*/*", ev.enc != null, ev.enc?.alg.orEmpty())
                             DebugLog.w("eager file fetch failed → downloadable: $nm")
                         }
                     }
@@ -992,8 +993,8 @@ class SyncService : Service() {
                         // On-demand (> threshold): record as downloadable; fetched on tap.
                         val nm = ev.name ?: "file"
                         val kind = if (imageMime != null) "image" else "file"
-                        dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, ev.blobId!!, nm, ev.size, ev.mime.firstOrNull() ?: "", enc = ev.enc != null))
-                        Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, ev.mime.firstOrNull() ?: "*/*", ev.enc != null)
+                        dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, ev.blobId!!, nm, ev.size, ev.mime.firstOrNull() ?: "", enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
+                        Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, ev.mime.firstOrNull() ?: "*/*", ev.enc != null, ev.enc?.alg.orEmpty())
                         SyncState.lastEvent.value = "↓ $nm (download)"
                         DebugLog.i("received file metadata: $nm (${ev.size} bytes, onDemand=${ev.onDemand}, e2e=${ev.enc != null})")
                     }

@@ -61,6 +61,43 @@ class ProtocolVectorsTest {
         }
     }
 
+    private fun unhex(s: String): ByteArray = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+    @Test
+    fun chunkedAeadMatchesVectors() {
+        val e2e = vectors["e2e"]!!.jsonObject
+        val key = unhex(e2e["keyHex"]!!.jsonPrimitive.content)
+        val cases = e2e["chunked"]!!.jsonArray
+        assertTrue(cases.isNotEmpty())
+        for (c in cases) {
+            val o = c.jsonObject
+            val name = o["name"]!!.jsonPrimitive.content
+            val pt = unhex(o["plaintextHex"]!!.jsonPrimitive.content)
+            val ct = unhex(o["ciphertextHex"]!!.jsonPrimitive.content)
+            val prefix = unhex(o["prefixHex"]!!.jsonPrimitive.content)
+            val chunk = o["chunkSize"]!!.jsonPrimitive.content.toInt()
+            // byte-exact seal with the fixed prefix
+            val out = java.io.ByteArrayOutputStream()
+            E2eCrypto.sealStream(key, pt.inputStream(), out, prefix, chunk)
+            assertEquals("$name: chunked ciphertext drifted", hex(ct), hex(out.toByteArray()))
+            // open: stream + in-memory dispatch
+            val dec = java.io.ByteArrayOutputStream()
+            assertEquals(name, pt.size.toLong(), E2eCrypto.openStream(key, ct.inputStream(), dec))
+            assertEquals(name, hex(pt), hex(dec.toByteArray()))
+            assertEquals(name, hex(pt), hex(E2eCrypto.openAny(key, E2eCrypto.ALG_CHUNKED, ct)))
+            // truncation must fail
+            val truncated = runCatching { E2eCrypto.openStream(key, ct.copyOf(ct.size - 1).inputStream(), java.io.ByteArrayOutputStream()) }
+            assertTrue("$name: truncated ciphertext accepted", truncated.isFailure)
+            // random-prefix seal round-trips, and the wrong alg never mis-decrypts
+            val rt = java.io.ByteArrayOutputStream()
+            E2eCrypto.sealStream(key, pt.inputStream(), rt)
+            assertEquals(name, hex(pt), hex(E2eCrypto.openAny(key, E2eCrypto.ALG_CHUNKED, rt.toByteArray())))
+            assertTrue(runCatching { E2eCrypto.open(key, rt.toByteArray()) }.isFailure || pt.isEmpty())
+        }
+        assertEquals(E2eCrypto.ALG, E2eCrypto.algFor(E2eCrypto.CHUNKED_MIN))
+        assertEquals(E2eCrypto.ALG_CHUNKED, E2eCrypto.algFor(E2eCrypto.CHUNKED_MIN + 1))
+    }
+
     @Test
     fun privacyClassifierParity() {
         val p = vectors["privacy"]!!.jsonObject

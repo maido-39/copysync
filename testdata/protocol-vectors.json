@@ -7,7 +7,37 @@
     "samples": [
       {
         "plaintext": "hello 한글 ✓ vectors",
-        "rawB64": "ylyCrjLRnHHu5elwMKgPaPJNKFduYFHCq8BEMoH3yywSaTRtnar9PSBUkYriyA3OQC9oHw=="
+        "rawB64": "Ium9ymXd4Rl1Q0mqydFAzEoUctV91yarxYtPVpAY7P1vI+3p8iwuNI8JdZ4JPbzEefzMLg=="
+      }
+    ],
+    "chunked": [
+      {
+        "name": "multi-chunk-100B-c32",
+        "prefixHex": "0001020304050607",
+        "chunkSize": 32,
+        "plaintextHex": "30313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839",
+        "ciphertextHex": "0001020304050607000000206053102a41277842de1ec0d944caf9862f3150b5c6606155dd7930259bdce7f07209ceb7ae57e17972b7e3df37d16e102c54993729c0ef08932893d440bf26c7b70e7d4ebfde07abb614a6840af7f5b7660fca4b4e26414b280a497e95a08df46b110bd86705f38393b7960cc3181b648d39b41f6bc3a3802684865b6a75a9bee1188ec3685a67fc8d75925e7f1b2bd7e4289bf040e888477d502426a2ff6121e834d3be"
+      },
+      {
+        "name": "exact-boundary-64B-c32",
+        "prefixHex": "a0a1a2a3a4a5a6a7",
+        "chunkSize": 32,
+        "plaintextHex": "30313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233",
+        "ciphertextHex": "a0a1a2a3a4a5a6a70000002018912e56170b0f74c6b3638e68622927bb35087fb414eb60bbd10fc804a8d24e0280ceb0d39e7e2cee8da383f978455b91a812ce0aa94a42f54876b9261c3b2b1f1b2bfd64c0cc2a8e84607e4537a881c627b282e416f2c7168daa0d0cdce5e2"
+      },
+      {
+        "name": "empty-c32",
+        "prefixHex": "ffffffffffffffff",
+        "chunkSize": 32,
+        "plaintextHex": "",
+        "ciphertextHex": "ffffffffffffffff000000200e3f9cae15c57cc089679474d2b3dfba"
+      },
+      {
+        "name": "small-default-chunk",
+        "prefixHex": "1122334455667788",
+        "chunkSize": 1048576,
+        "plaintextHex": "68656c6c6f",
+        "ciphertextHex": "112233445566778800100000b5ae5856e93fc0f45c7b70c9be0de99b7e7c6e3603"
       }
     ]
   },

@@ -11,9 +11,11 @@ package main
 //   COPYSYNC_WRITE_VECTORS=1 go test ./cmd/copyctl -run TestProtocolVectors
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,6 +37,11 @@ type vectors struct {
 			Plaintext string `json:"plaintext"`
 			RawB64    string `json:"rawB64"` // nonce(12) || ciphertext || tag(16), standard base64
 		} `json:"samples"`
+		// Chunked AEAD (enc.alg = aes-256-gcm-chunked), deterministic: the
+		// generator fixes the nonce prefix and uses tiny chunks so the vectors
+		// cover a multi-chunk stream, an exact chunk-boundary end, and an empty
+		// plaintext. Same key as above.
+		Chunked []chunkedVec `json:"chunked"`
 	} `json:"e2e"`
 	Privacy struct {
 		CustomPatterns []string `json:"customPatterns"`
@@ -51,6 +58,14 @@ type vectors struct {
 	} `json:"frames"`
 }
 
+type chunkedVec struct {
+	Name          string `json:"name"`
+	PrefixHex     string `json:"prefixHex"`
+	ChunkSize     uint32 `json:"chunkSize"`
+	PlaintextHex  string `json:"plaintextHex"`
+	CiphertextHex string `json:"ciphertextHex"`
+}
+
 func str(s string) *string { return &s }
 
 // seed is the hand-written part of the vector file; the generator fills in the
@@ -63,6 +78,13 @@ func seed() vectors {
 		Plaintext string `json:"plaintext"`
 		RawB64    string `json:"rawB64"`
 	}{Plaintext: "hello 한글 ✓ vectors"})
+	pat := bytes.Repeat([]byte("0123456789"), 10) // 100 bytes
+	v.E2E.Chunked = []chunkedVec{
+		{Name: "multi-chunk-100B-c32", PrefixHex: "0001020304050607", ChunkSize: 32, PlaintextHex: hex.EncodeToString(pat)},
+		{Name: "exact-boundary-64B-c32", PrefixHex: "a0a1a2a3a4a5a6a7", ChunkSize: 32, PlaintextHex: hex.EncodeToString(pat[:64])},
+		{Name: "empty-c32", PrefixHex: "ffffffffffffffff", ChunkSize: 32, PlaintextHex: ""},
+		{Name: "small-default-chunk", PrefixHex: "1122334455667788", ChunkSize: chunkSize, PlaintextHex: hex.EncodeToString([]byte("hello"))},
+	}
 	v.Privacy.CustomPatterns = []string{`^sk-[A-Za-z0-9]{20,}$`}
 	for _, c := range []struct {
 		t string
@@ -119,6 +141,16 @@ func TestProtocolVectors(t *testing.T) {
 			}
 			v.E2E.Samples[i].RawB64 = base64.StdEncoding.EncodeToString(raw)
 		}
+		for i := range v.E2E.Chunked {
+			cv := &v.E2E.Chunked[i]
+			var prefix [8]byte
+			copy(prefix[:], mustHex(t, cv.PrefixHex))
+			var out bytes.Buffer
+			if err := sealStreamWith(key, prefix, cv.ChunkSize, bytes.NewReader(mustHex(t, cv.PlaintextHex)), &out); err != nil {
+				t.Fatal(err)
+			}
+			cv.CiphertextHex = hex.EncodeToString(out.Bytes())
+		}
 		b, _ := json.MarshalIndent(v, "", "  ")
 		if err := os.MkdirAll(filepath.Dir(vectorsPath), 0o755); err != nil {
 			t.Fatal(err)
@@ -157,6 +189,52 @@ func TestProtocolVectors(t *testing.T) {
 		raw2, _ := seal(key, []byte(s.Plaintext))
 		if pt2, err := open(key, raw2); err != nil || string(pt2) != s.Plaintext {
 			t.Fatalf("seal/open round trip failed: %v", err)
+		}
+	}
+
+	// Chunked AEAD: byte-exact seal with a fixed prefix, open, and tamper checks.
+	for _, cv := range v.E2E.Chunked {
+		pt := mustHex(t, cv.PlaintextHex)
+		ct := mustHex(t, cv.CiphertextHex)
+		var prefix [8]byte
+		copy(prefix[:], mustHex(t, cv.PrefixHex))
+		var out bytes.Buffer
+		if err := sealStreamWith(key, prefix, cv.ChunkSize, bytes.NewReader(pt), &out); err != nil {
+			t.Fatalf("%s: sealStreamWith: %v", cv.Name, err)
+		}
+		if !bytes.Equal(out.Bytes(), ct) {
+			t.Fatalf("%s: chunked ciphertext drifted:\n got %x\nwant %x", cv.Name, out.Bytes(), ct)
+		}
+		var dec bytes.Buffer
+		if n, err := openStream(key, bytes.NewReader(ct), &dec); err != nil || n != int64(len(pt)) || !bytes.Equal(dec.Bytes(), pt) {
+			t.Fatalf("%s: openStream = %d bytes, err %v", cv.Name, n, err)
+		}
+		if got, err := openAny(key, e2eAlgChunked, ct); err != nil || !bytes.Equal(got, pt) {
+			t.Fatalf("%s: openAny: %v", cv.Name, err)
+		}
+		if got, err := openAuto(key, ct); err != nil || !bytes.Equal(got, pt) {
+			t.Fatalf("%s: openAuto: %v", cv.Name, err)
+		}
+		// Truncation (drop the last byte) and a dropped final chunk must fail.
+		if _, err := openStream(key, bytes.NewReader(ct[:len(ct)-1]), io.Discard); err == nil {
+			t.Fatalf("%s: truncated ciphertext accepted", cv.Name)
+		}
+		if int(cv.ChunkSize) < len(pt) {
+			cut := ct[:len(ct)-(len(pt)%int(cv.ChunkSize))-gcmTag]
+			if len(pt)%int(cv.ChunkSize) == 0 {
+				cut = ct[:len(ct)-int(cv.ChunkSize)-gcmTag]
+			}
+			if _, err := openStream(key, bytes.NewReader(cut), io.Discard); err == nil {
+				t.Fatalf("%s: ciphertext missing its final chunk accepted", cv.Name)
+			}
+		}
+		// A random-prefix seal round-trips too.
+		var rt bytes.Buffer
+		if err := sealStream(key, bytes.NewReader(pt), &rt); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := openAny(key, e2eAlgChunked, rt.Bytes()); err != nil || !bytes.Equal(got, pt) {
+			t.Fatalf("%s: random-prefix round trip: %v", cv.Name, err)
 		}
 	}
 
@@ -244,6 +322,14 @@ func TestProtocolVectors(t *testing.T) {
 			}
 		}
 	}
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func containsBytes(b []byte, s string) bool {

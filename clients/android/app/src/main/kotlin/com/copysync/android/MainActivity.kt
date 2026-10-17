@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
                 name = intent.getStringExtra("cs_dl_name") ?: "file",
                 mime = intent.getStringExtra("cs_dl_mime") ?: "*/*",
                 encrypted = intent.getBooleanExtra("cs_dl_enc", false),
+                encAlg = intent.getStringExtra("cs_dl_alg").orEmpty(),
             )
         }
     }

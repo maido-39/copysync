@@ -32,6 +32,33 @@ fn e2e_key_derivation_and_open_match_vectors() {
 }
 
 #[test]
+fn chunked_aead_matches_vectors() {
+    let v = vectors();
+    let e = &v["e2e"];
+    let key = hex::decode(e["keyHex"].as_str().unwrap()).unwrap();
+    let cases = e["chunked"].as_array().expect("e2e.chunked vectors (regenerate with the Go test)");
+    assert!(!cases.is_empty());
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let pt = hex::decode(c["plaintextHex"].as_str().unwrap()).unwrap();
+        let ct = hex::decode(c["ciphertextHex"].as_str().unwrap()).unwrap();
+        let prefix: [u8; 8] = hex::decode(c["prefixHex"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let chunk = c["chunkSize"].as_u64().unwrap() as u32;
+        // byte-exact seal with the fixed prefix
+        let mut out = Vec::new();
+        e2e::seal_stream_with(&key, prefix, chunk, &mut &pt[..], &mut out).unwrap();
+        assert_eq!(hex::encode(&out), hex::encode(&ct), "{name}: chunked ciphertext drifted");
+        // open (stream + in-memory dispatch)
+        let mut dec = Vec::new();
+        assert_eq!(e2e::open_stream(&key, &mut &ct[..], &mut dec).unwrap() as usize, pt.len(), "{name}");
+        assert_eq!(dec, pt, "{name}");
+        assert_eq!(e2e::open_any(&key, e2e::ALG_CHUNKED, &ct).unwrap(), pt, "{name}");
+        // truncation must fail
+        assert!(e2e::open_stream(&key, &mut &ct[..ct.len() - 1], &mut Vec::new()).is_err(), "{name}: truncated accepted");
+    }
+}
+
+#[test]
 fn privacy_classifier_parity() {
     let v = vectors();
     let p = &v["privacy"];

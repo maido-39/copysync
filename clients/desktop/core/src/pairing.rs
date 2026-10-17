@@ -33,15 +33,27 @@ struct ClaimResp {
 }
 
 /// Redeem an OTP over the pinned connection and return a populated [`Config`].
-/// If `pin` is empty, the server's pin is discovered via TOFU first.
+///
+/// `pin` is the server's SPKI pin shown in the admin UI / pairing QR. When it is
+/// empty the pin can only be learnt from the server itself (trust-on-first-use,
+/// which a network attacker in the middle of the FIRST connection could
+/// substitute) — so that path requires the caller to pass `allow_tofu = true`
+/// explicitly, after telling the user. Until pairing moves to a PAKE, the
+/// out-of-band pin is what makes pairing MITM-proof.
 pub async fn claim(
     base: &str,
     pin: &str,
     otp: &str,
     device_name: &str,
     e2e_pass: &str,
+    allow_tofu: bool,
 ) -> anyhow::Result<Config> {
     let pin = if pin.trim().is_empty() {
+        if !allow_tofu {
+            anyhow::bail!(
+                "서버 핀(SPKI)이 없습니다 — 관리자 화면/페어링 QR의 핀을 입력하세요. 핀 없이 처음 보는 서버를 신뢰(TOFU)하려면 그 옵션을 명시적으로 켜야 합니다."
+            );
+        }
         server_info_insecure(base).await?.spki_pin
     } else {
         pin.trim().to_string()

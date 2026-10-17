@@ -132,6 +132,7 @@ object Notifications {
         name: String,
         mime: String,
         encrypted: Boolean,
+        encAlg: String = "",
         imageBytes: ByteArray? = null,
     ) {
         val intent = Intent(ctx, MainActivity::class.java).apply {
@@ -139,6 +140,7 @@ object Notifications {
             putExtra("cs_dl_name", name)
             putExtra("cs_dl_mime", mime)
             putExtra("cs_dl_enc", encrypted)
+            putExtra("cs_dl_alg", encAlg)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         val pi = PendingIntent.getActivity(

@@ -178,8 +178,38 @@ without a third-party AEAD library):
 - text → `inlineText` = base64(nonce‖ct), and `sha256` = sha256(ciphertext);
 - files → the blob bytes ARE the sealed blob and `blobId = sha256(ciphertext)`.
 
-`enc = { alg: "aes-256-gcm", keyId }` marks the clip (`keyId` = first 16 hex of
-sha256(key), for fast mismatch detection). Because the server already never
+`enc = { alg, keyId }` marks the clip (`keyId` = first 16 hex of sha256(key), for
+fast mismatch detection). `alg` names the AEAD framing of the payload:
+
+| `alg` | framing | used for |
+|---|---|---|
+| `aes-256-gcm` | one GCM message: `nonce(12) ‖ ct‖tag(16)` | text/HTML, and blobs ≤ 4 MiB |
+| `aes-256-gcm-chunked` | streamed, see below | blobs > 4 MiB (files, large images) |
+
+**Chunked framing** (`aes-256-gcm-chunked`). One GCM message needs the whole
+plaintext *and* ciphertext in memory, so a 2 GB E2E file used to cost ~4 GB of
+RAM on the sender and again on the receiver. The chunked format seals the stream
+1 MiB at a time (constant memory on both sides) and binds every chunk to its
+index and a final flag, so a truncated, reordered or spliced blob fails to
+decrypt instead of silently yielding a shorter/different file:
+
+```
+header   = prefix(8 random) ‖ chunkSize(u32 BE)          (12 bytes)
+nonce_i  = prefix ‖ u32 BE(i)                            (12 bytes)
+aad_i    = u32 BE(i) ‖ final(0x00 | 0x01)                (5 bytes)
+chunk_i  = AES-256-GCM(key, nonce_i, aad_i, pt_i)        (len(pt_i) + 16 bytes)
+```
+
+Every chunk but the last carries exactly `chunkSize` plaintext bytes; the last
+carries `0..=chunkSize` and is flagged final (an empty plaintext is one final
+chunk of 16 tag bytes). Senders use `chunkSize = 1 MiB`; receivers accept any
+header value in `1..=16 MiB` (memory-DoS guard) and reject anything else. The
+sender picks the framing by plaintext size (`> 4 MiB ⇒ chunked`); receivers
+dispatch on `enc.alg` and accept both, so clips from older clients (which only
+ever send `aes-256-gcm`) keep decrypting. `blobId`/`sha256` are over the framed
+ciphertext as before. All three clients seal large files disk-to-disk and
+stream them over the blob channel (`Content-Length` set), and the desktop
+downloads large non-image blobs straight to disk and decrypts them there. Because the server already never
 inspects payloads, it relays and stores **only ciphertext** — it is
 zero-knowledge for *content*. Receivers with the matching key decrypt; others
 see only ciphertext. Server-originated admin broadcast is disabled while E2E is
@@ -238,12 +268,18 @@ server stores only its HMAC.
 
 ## Stage 3 status
 
-Implemented: E2E (AES-256-GCM, passphrase-derived group key — see above) and
-bearer-token rotation (`token_rotate`). Still open: upgrading pairing to a
-SPAKE2 PAKE to remove the trust-on-first-use pin exchange (blocked on a vetted
-Kotlin SPAKE2 implementation). Chunked/streaming AEAD for very large E2E files
-(today a file is one GCM message, so sender and receiver hold it in memory) is
-a planned, incompatible change and will bump `proto`.
+Implemented: E2E (AES-256-GCM, passphrase-derived group key — see above),
+chunked/streaming AEAD for large E2E files (`aes-256-gcm-chunked`, additive: an
+`enc.alg` value, so `proto` stays `1`; receivers accept both framings) and
+bearer-token rotation (`token_rotate`).
+
+Pairing is still trust-on-first-use for the SPKI pin **when the pin is not
+supplied out of band**. A SPAKE2 PAKE would remove that, but there is no vetted
+Kotlin SPAKE2 implementation and a hand-rolled PAKE is riskier than the status
+quo, so instead the TOFU path is now *explicit*: every client refuses a pin-less
+pairing unless the user opts in (`copyctl pair --trust-first-use`,
+`copysync-agent pair --trust-first-use`, the "첫 연결 신뢰" checkbox in the desktop
+UIs); the QR / mDNS pairing flows always carry the pin and never hit TOFU.
 
 ## Versioning
 

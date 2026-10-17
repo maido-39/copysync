@@ -15,11 +15,13 @@ sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
 
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
+# ReaderStream for streaming blob uploads (blob::put_blob_file).
+tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 rustls = "0.23"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json", "stream"] }
 x509-parser = "0.16"
 
 argon2 = "0.5"
@@ -38,6 +40,10 @@ dirs = "5"
 # `monitor` pulls windows-win for AddClipboardFormatListener (event-driven
 # clipboard watcher — see engine::clipboard_loop).
 clipboard-win = { version = "5", features = ["monitor"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# At-rest history key in the OS keyring (history::at_rest_key); file fallback elsewhere.
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

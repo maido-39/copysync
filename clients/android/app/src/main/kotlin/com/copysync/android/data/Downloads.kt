@@ -13,7 +13,7 @@ import java.time.Duration
 object Downloads {
     /** Downloads a blob (broker-pulls if on demand) into a caller-chosen URI
      *  (e.g. a Storage Access Framework document). Blocking; call off the main thread. */
-    fun fetchToUri(ctx: Context, blobId: String, destUri: Uri, encrypted: Boolean) {
+    fun fetchToUri(ctx: Context, blobId: String, destUri: Uri, encrypted: Boolean, encAlg: String = "") {
         val settings = Settings(ctx)
         val secrets = Secrets(ctx)
         val token = secrets.token ?: error("not paired")
@@ -34,8 +34,15 @@ object Downloads {
                     val sid = settings.serverId
                     require(!pass.isNullOrEmpty() && sid != null) { "encrypted but no passphrase set" }
                     val key = E2eCrypto.deriveKey(pass, sid)
-                    val raw = resp.body?.bytes() ?: ByteArray(0)
-                    out.write(E2eCrypto.open(key, raw)) // decrypt in memory (download is user-initiated)
+                    val body = resp.body?.byteStream() ?: ByteArray(0).inputStream()
+                    if (encAlg == E2eCrypto.ALG_CHUNKED) {
+                        // Chunked AEAD: decrypt as it streams — constant memory for any size.
+                        E2eCrypto.openStream(key, java.io.BufferedInputStream(body), out)
+                    } else {
+                        // Single-shot format: must be opened whole (small by construction —
+                        // senders switch to chunked above CHUNKED_MIN).
+                        out.write(E2eCrypto.open(key, body.readBytes()))
+                    }
                 } else {
                     resp.body?.byteStream()?.copyTo(out)
                 }

@@ -90,7 +90,8 @@ func cmdPair(args []string) error {
 	server := fs.String("server", "", "server base URL, e.g. https://192.168.1.10:8443")
 	otp := fs.String("otp", "", "one-time pairing code")
 	name := fs.String("name", "", "this device's unique name")
-	pin := fs.String("pin", "", "server SPKI pin (base64); empty = trust on first use")
+	pin := fs.String("pin", "", "server SPKI pin (base64) from the admin UI / pairing QR")
+	tofu := fs.Bool("trust-first-use", false, "allow learning the pin from the server itself when --pin is omitted (MITM-able on the first connection)")
 	e2ePass := fs.String("e2e-pass", "", "optional E2E passphrase; enables client-side encryption")
 	cfgPath := fs.String("config", defaultConfigPath(), "config file path")
 	_ = fs.Parse(args)
@@ -99,6 +100,9 @@ func cmdPair(args []string) error {
 	}
 	usedPin := *pin
 	if usedPin == "" {
+		if !*tofu {
+			return fmt.Errorf("--pin is required (the server's SPKI pin is shown in the admin UI and the pairing QR); to learn it from the server itself on first use — MITM-able — pass --trust-first-use explicitly")
+		}
 		si, err := fetchServerInfoInsecure(*server)
 		if err != nil {
 			return fmt.Errorf("could not fetch server info: %w", err)
@@ -269,7 +273,9 @@ func cmdPull(args []string) error {
 		return fmt.Errorf("pull failed (HTTP %d): %w", code, err)
 	}
 	if cl.key != nil {
-		pt, derr := open(cl.key, data)
+		// A bare blob id carries no enc.alg: try both AEAD formats (GCM makes a
+		// wrong guess fail, never mis-decrypt).
+		pt, derr := openAuto(cl.key, data)
 		if derr != nil {
 			return fmt.Errorf("decrypt failed (wrong passphrase?): %w", derr)
 		}

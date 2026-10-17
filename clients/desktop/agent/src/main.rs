@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use copysync_core::engine::{self, Cmd, EngineState, Emitter, RosterDevice as CoreRoster, Status as CoreStatus};
 use copysync_core::history::History;
 use copysync_core::protocol::Targets;
-use copysync_core::{discovery, e2e, pairing, Config};
+use copysync_core::{discovery, pairing, Config};
 
 use copysync_ipc::{
     socket_display, socket_name, ClipInfo, Event, FoundServer, HistRow, Outbound, Request,
@@ -585,12 +585,7 @@ impl Drop for AbortOnDrop {
 /// seconds plus up to ~700ms jitter so a crash-looping build doesn't hammer in a
 /// tight loop and many devices don't relaunch in lockstep.
 fn supervisor_backoff(attempt: u32) -> std::time::Duration {
-    let secs = (1u64 << attempt.min(5)).min(30);
-    let jitter = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.subsec_millis() as u64) % 700)
-        .unwrap_or(0);
-    std::time::Duration::from_millis(secs * 1000 + jitter)
+    copysync_core::engine::backoff_delay(attempt)
 }
 
 // ----------------------------------------------------------------- history key
@@ -598,36 +593,7 @@ fn supervisor_backoff(attempt: u32) -> std::time::Duration {
 /// 32-byte key for at-rest history encryption. OS keyring on macOS/Windows; a
 /// 0600 key file fallback elsewhere. Ported from the Tauri shell's `history_key`.
 fn history_key(data_dir: &Path) -> [u8; 32] {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        if let Ok(entry) = keyring::Entry::new("copysync", "history-key") {
-            if let Ok(b64) = entry.get_password() {
-                if let Ok(raw) = STANDARD.decode(&b64) {
-                    if let Ok(k) = <[u8; 32]>::try_from(raw.as_slice()) {
-                        return k;
-                    }
-                }
-            }
-            let k = e2e::random_key();
-            let _ = entry.set_password(&STANDARD.encode(k));
-            return k;
-        }
-    }
-    let kf = data_dir.join("history.key");
-    if let Ok(b) = std::fs::read(&kf) {
-        if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
-            return k;
-        }
-    }
-    let k = e2e::random_key();
-    let _ = std::fs::write(&kf, k);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&kf, std::fs::Permissions::from_mode(0o600));
-    }
-    k
+    copysync_core::history::at_rest_key(data_dir)
 }
 
 // ----------------------------------------------------------------- request handling
@@ -752,9 +718,10 @@ async fn handle_request(engine: &Arc<Engine>, req: Request) -> Outbound {
             name,
             pin,
             e2e_pass,
+            trust_first_use,
         } => {
-            dlog(&format!("Pair attempt: server={server:?} name={name:?}"));
-            match pairing::claim(&server, &pin, &otp, &name, &e2e_pass).await {
+            dlog(&format!("Pair attempt: server={server:?} name={name:?} tofu={trust_first_use}"));
+            match pairing::claim(&server, &pin, &otp, &name, &e2e_pass, trust_first_use).await {
                 Ok(cfg) => {
                     if let Err(e) = cfg.save(&engine.state.cfg_path) {
                         dlog(&format!("Pair config save failed: {e:#}"));
@@ -1177,10 +1144,11 @@ fn main() -> Result<()> {
                 name: flag(r, "--name").unwrap_or_else(|| "desktop".into()),
                 pin: flag(r, "--pin").unwrap_or_default(),
                 e2e_pass: flag(r, "--e2e").unwrap_or_default(),
+                trust_first_use: r.iter().any(|a| a == "--trust-first-use"),
             })
         }
         Some(other) => {
-            eprintln!("usage: copysync-agent [serve|status|pair|send <text>|history|watch|discover|reconnect] (got {other:?})");
+            eprintln!("usage: copysync-agent [serve|status|pair --server URL --otp CODE [--name N] [--pin B64 | --trust-first-use] [--e2e PASS]|send <text>|history|watch|discover|reconnect] (got {other:?})");
             std::process::exit(2);
         }
     }

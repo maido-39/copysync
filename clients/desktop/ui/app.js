@@ -239,6 +239,7 @@ $("#pair-btn").addEventListener("click", async () => {
       name: $("#p-name").value.trim() || "desktop",
       pin: $("#p-pin").value.trim(),
       e2ePass: $("#p-e2e").value,
+      trustFirstUse: !!($("#p-tofu") && $("#p-tofu").checked),
     });
     msg.className = "msg ok"; msg.textContent = "페어링 완료!";
     dbgForce("🔗 페어링 완료 server=" + $("#p-server").value.trim());

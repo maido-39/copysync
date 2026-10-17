@@ -1,6 +1,7 @@
 package com.copysync.android.data
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -11,6 +12,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 /** A clipboard history row (offline preservation + search). */
@@ -30,6 +33,9 @@ data class ClipEntity(
     val mime: String = "",
     val enc: Boolean = false, // payload was E2E-encrypted on the wire
     val localPath: String? = null, // set after a file is downloaded
+    /** The AEAD format of an encrypted blob ("aes-256-gcm" | "aes-256-gcm-chunked");
+     *  a later download must know which one to open. "" for plaintext / legacy rows. */
+    @ColumnInfo(defaultValue = "") val encAlg: String = "",
 )
 
 @Dao
@@ -53,7 +59,7 @@ interface ClipDao {
     suspend fun deleteByClipId(id: String)
 }
 
-@Database(entities = [ClipEntity::class], version = 3, exportSchema = false)
+@Database(entities = [ClipEntity::class], version = 4, exportSchema = false)
 abstract class HistoryDb : RoomDatabase() {
     abstract fun clipDao(): ClipDao
 
@@ -64,7 +70,14 @@ abstract class HistoryDb : RoomDatabase() {
         fun get(context: Context): HistoryDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext, HistoryDb::class.java, "copysync-history.db",
-            ).fallbackToDestructiveMigration().build().also { instance = it }
+            ).addMigrations(MIGRATION_3_4).fallbackToDestructiveMigration().build().also { instance = it }
+        }
+
+        /** v4: `encAlg` column (chunked AEAD). Additive, so history survives the upgrade. */
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE clips ADD COLUMN encAlg TEXT NOT NULL DEFAULT ''")
+            }
         }
     }
 }

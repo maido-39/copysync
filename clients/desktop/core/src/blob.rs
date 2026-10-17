@@ -73,6 +73,119 @@ pub async fn put_blob(
     }
 }
 
+/// PUT a file whose content address `id` (`sha256:` of exactly its bytes) is
+/// already known, streaming it from disk: large E2E files are sealed to a parked
+/// ciphertext file first (see `e2e::seal_stream`) and never held in memory.
+pub async fn put_blob_file(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    path: &std::path::Path,
+    id: &str,
+) -> anyhow::Result<()> {
+    let url = format!("{}/blob/{}", base.trim_end_matches('/'), id);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        // A streaming body cannot be replayed, so each attempt re-opens the file.
+        let file = tokio::fs::File::open(path).await?;
+        let len = file.metadata().await?.len();
+        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+        let req = client
+            .put(&url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(body);
+        let err = match req.send().await {
+            Ok(resp) if resp.status().is_success() => return Ok(()),
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                BlobError::Http { op: "PUT", status, body: text.trim().to_string() }
+            }
+            Err(e) => BlobError::Transport { op: "PUT", source: e },
+        };
+        if !err.transient() || attempt >= ATTEMPTS {
+            return Err(err.into());
+        }
+        crate::engine::debug_log("blob", &format!("PUT(file) attempt {attempt}/{ATTEMPTS} failed ({err}); retrying"));
+        tokio::time::sleep(backoff(attempt)).await;
+    }
+}
+
+/// GET a blob straight to `dest`, hashing as it streams (the id is verified
+/// before the file is renamed into place; a mismatch leaves nothing behind).
+/// Returns the byte count. For large inbound files, so a 2 GB transfer is never
+/// resident in memory.
+pub async fn get_blob_to_file(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    id: &str,
+    dest: &std::path::Path,
+) -> anyhow::Result<u64> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let url = format!("{}/blob/{}", base.trim_end_matches('/'), id);
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let err = match client.get(&url).bearer_auth(token).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let mut f = tokio::fs::File::create(&part).await?;
+                let mut h = Sha256::new();
+                let mut n: u64 = 0;
+                let mut stream = resp.bytes_stream();
+                let mut terr: Option<BlobError> = None;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(b) => {
+                            h.update(&b);
+                            n += b.len() as u64;
+                            if let Err(e) = f.write_all(&b).await {
+                                drop(f);
+                                let _ = tokio::fs::remove_file(&part).await;
+                                return Err(e.into());
+                            }
+                        }
+                        Err(e) => {
+                            terr = Some(BlobError::Transport { op: "GET", source: e });
+                            break;
+                        }
+                    }
+                }
+                f.flush().await?;
+                drop(f);
+                match terr {
+                    Some(e) => {
+                        let _ = tokio::fs::remove_file(&part).await;
+                        e
+                    }
+                    None => {
+                        let got = format!("sha256:{}", hex::encode(h.finalize()));
+                        if got != id {
+                            let _ = tokio::fs::remove_file(&part).await;
+                            return Err(BlobError::HashMismatch { requested: id.to_string(), got }.into());
+                        }
+                        tokio::fs::rename(&part, dest).await?;
+                        return Ok(n);
+                    }
+                }
+            }
+            Ok(resp) => BlobError::Http { op: "GET", status: resp.status().as_u16(), body: String::new() },
+            Err(e) => BlobError::Transport { op: "GET", source: e },
+        };
+        if !err.transient() || attempt >= ATTEMPTS {
+            return Err(err.into());
+        }
+        crate::engine::debug_log("blob", &format!("GET(file) attempt {attempt}/{ATTEMPTS} failed ({err}); retrying"));
+        tokio::time::sleep(backoff(attempt)).await;
+    }
+}
+
 /// GET a blob. The server may long-poll (up to ~60s) while it pulls an on-demand
 /// blob from the origin device, so callers should use [`pull_client`] for those.
 pub async fn get_blob(

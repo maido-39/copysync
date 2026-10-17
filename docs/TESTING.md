@@ -158,9 +158,11 @@ cd clients/android && ./gradlew :app:testDebugUnitTest
 ```
 
 `testdata/protocol-vectors.json`은 세 구현(Go/Rust/Kotlin)이 **같은 파일**로 검증하는
-골든 벡터입니다. E2E 샘플(암호문)은 Go에서 생성합니다 — 프로토콜을 바꾸면
-`COPYSYNC_WRITE_VECTORS=1 go test ./cmd/copyctl -run TestProtocolVectors` 로 재생성한 뒤
-나머지 두 테스트가 통과하는지 확인하세요.
+골든 벡터입니다. E2E 샘플(암호문)과 **청크 AEAD 벡터**(`e2e.chunked`: 고정 nonce prefix +
+작은 청크로 멀티 청크/정확한 경계/빈 평문/기본 청크 4건 — 세 구현이 바이트 단위로 같은
+암호문을 만들고, 절단·최종 청크 누락을 거부하는지 검증)는 Go에서 생성합니다 — 프로토콜을
+바꾸면 `COPYSYNC_WRITE_VECTORS=1 go test ./cmd/copyctl -run TestProtocolVectors` 로 재생성한
+뒤 나머지 두 테스트가 통과하는지 확인하세요.
 
 ---
 

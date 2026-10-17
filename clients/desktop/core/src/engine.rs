@@ -313,9 +313,17 @@ enum BlobResult {
     /// An inbound blob download finished. On success the loop decrypts + applies
     /// the bytes to the clipboard / history (the tail of `handle_incoming`).
     Download {
-        outcome: Result<Vec<u8>, (&'static str, String)>,
+        outcome: Result<Prepared, (&'static str, String)>,
         ev: ClipEvent,
     },
+}
+
+/// An inbound blob after the OFF-LOOP work: decrypted (E2E) and, for images,
+/// already decoded to RGBA, so `apply_blob` on the actor only writes the file
+/// and sets the clipboard.
+struct Prepared {
+    body: Body,
+    image: Option<Image>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -363,6 +371,87 @@ pub struct EngineState {
     pub cfg_path: PathBuf,
     pub downloads: PathBuf,
     pub data_dir: PathBuf, // for cache_outbound_image's clip-out dir
+}
+
+/// Run-lifetime state of the sync actor, shared by every helper the connection
+/// loop calls. Replaces the 8–13-argument helper signatures (idx: engine Actor
+/// refactor): one owner for the config/key/HTTP clients, the host-facing
+/// emitter + state, the off-loop blob result channel, the per-connection
+/// server limits, and the small amount of mutable bookkeeping (seq counter,
+/// echo-dedup rings, on-demand holds, re-send stashes).
+struct Actor {
+    cfg: Config,
+    key: Option<(Vec<u8>, String)>,
+    http: reqwest::Client,
+    pull: reqwest::Client,
+    emit: Arc<dyn Emitter>,
+    state: EngineState,
+    blob_tx: UnboundedSender<BlobResult>,
+    /// Server limits from the current connection's hello (0 = unknown).
+    limits: Limits,
+    seq: u64,
+    recent_text: Dedup,
+    recent_img: Dedup,
+    recent_files: Dedup,
+    on_demand: HashMap<String, Hold>,
+    /// Insertion order for `on_demand`, so the bounded ring can evict the oldest
+    /// advertised-but-unfetched hold (see hold_on_demand) — the leak fix.
+    on_demand_order: VecDeque<String>,
+    /// Uploads whose T_CLIP advertisement failed on a dead socket; re-sent at
+    /// the head of the next connection (the bytes are already on the server).
+    pending_uploads: Vec<BlobResult>,
+    /// Text clips sent but not yet acked by the server (re-sent on reconnect).
+    pending_acks: VecDeque<(Instant, ClipEvent)>,
+}
+
+/// Per-connection limits the server advertises in `hello_ok`.
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    /// Files larger than this are advertised on demand (0 = always eager).
+    on_demand_threshold: i64,
+    /// Max WS frame the server reads; a text clip over it is refused up front.
+    max_msg: i64,
+    /// Max blob the server stores; a file over it is refused up front.
+    blob_cap: i64,
+}
+
+impl Actor {
+    fn emit(&self) -> &dyn Emitter {
+        &*self.emit
+    }
+    fn hist(&self) -> &Arc<Mutex<History>> {
+        &self.state.hist
+    }
+    fn targets(&self) -> Targets {
+        current_targets(&self.state.targets)
+    }
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+    /// `(http client, server base URL, bearer token)` for a blob worker task.
+    fn blob_auth(&self, client: &reqwest::Client) -> (reqwest::Client, String, String) {
+        (client.clone(), self.cfg.server_url.clone(), self.cfg.token.clone())
+    }
+    /// `enc` metadata for a payload of `size` plaintext bytes (None when E2E is
+    /// off). Large payloads use the chunked AEAD format — see `e2e::alg_for`.
+    fn enc_meta(&self, size: u64) -> Option<EncMeta> {
+        self.key.as_ref().map(|(_, kid)| EncMeta { alg: e2e::alg_for(size).into(), key_id: kid.clone(), nonce: String::new() })
+    }
+    /// Insert an on-demand hold (see [`hold_on_demand`]), keeping an earlier hold
+    /// for the same content if one is still waiting.
+    fn hold(&mut self, blob_id: String, hold: Hold) {
+        if self.on_demand.contains_key(&blob_id) {
+            drop(hold);
+        } else {
+            hold_on_demand(&mut self.on_demand, &mut self.on_demand_order, blob_id, hold);
+        }
+    }
+    fn release_hold(&mut self, id: &str) {
+        if self.on_demand.remove(id).is_some() {
+            self.on_demand_order.retain(|k| k != id);
+        }
+    }
 }
 
 fn sha_hex(b: &[u8]) -> String {
@@ -940,7 +1029,6 @@ pub async fn run(
     emit: Arc<dyn Emitter>,
     mut rx: UnboundedReceiver<Cmd>,
 ) {
-    let mut cfg = cfg;
     // Enable detailed debug logging from the persisted flag (env var is additive).
     set_debug_from_config(&cfg);
     dlog!(
@@ -952,10 +1040,10 @@ pub async fn run(
         debug_enabled()
     );
     let cfg_path = state.cfg_path.clone();
-    let hist = state.hist.clone();
     let status = state.status.clone();
     let roster = state.roster.clone();
-    let downloads = state.downloads.clone();
+    let reconnect = state.reconnect.clone();
+    let exclude_flag = state.exclude_sensitive.clone();
 
     // Liveness: ping this often; reconnect if no frame arrives within the watchdog
     // (the server pings every 30s, so 75s = ~2 missed pings = a dead link).
@@ -972,22 +1060,7 @@ pub async fn run(
             return;
         }
     };
-    let key = cfg.e2e_key();
     let custom_res = cfg.custom_regexes();
-    let exclude_flag = state.exclude_sensitive.clone();
-    let http = pinning::http_client(pin);
-    let pull = blob::pull_client(pin);
-    let mut seq: u64 = 0;
-    let mut recent_text: Dedup = VecDeque::new();
-    let mut recent_img: Dedup = VecDeque::new();
-    let mut recent_files: Dedup = VecDeque::new();
-    let mut on_demand: HashMap<String, Hold> = HashMap::new();
-    // Insertion order for `on_demand`, so the bounded ring can evict the oldest
-    // advertised-but-unfetched hold (see hold_on_demand) — the leak fix.
-    let mut on_demand_order: VecDeque<String> = VecDeque::new();
-    let reconnect = state.reconnect.clone();
-    let mut attempt: u32 = 0;
-
     // idx 0 fix: the OFF-LOOP blob result channel lives for the WHOLE run, NOT
     // per-connection. A transfer that started on a prior connection (a slow
     // upload/download, or the server's up-to-60s on-demand long-poll) finishes
@@ -995,24 +1068,35 @@ pub async fn run(
     // connection, that result would land in a dropped receiver and be silently
     // lost — the clip would never be advertised (outbound) or applied (inbound).
     // Keeping it persistent means the result is still delivered on the NEW
-    // socket. Declared like seq/recent_*/on_demand above.
+    // socket.
     let (blob_tx, mut blob_rx) = tokio::sync::mpsc::unbounded_channel::<BlobResult>();
-    // idx 0 fix: when an Upload result arrives but the current socket's T_CLIP
-    // send fails (e.g. the link dropped between the upload finishing and the
-    // advertise), we don't discard the clip — we stash the already-built
-    // ClipEvent (plus its history/emit bookkeeping) here and re-advertise it at
-    // the top of the next connection so the peers still learn about the blob.
-    let mut pending_uploads: Vec<BlobResult> = Vec::new();
+    let mut a = Actor {
+        key: cfg.e2e_key(),
+        http: pinning::http_client(pin),
+        pull: blob::pull_client(pin),
+        cfg,
+        emit,
+        state,
+        blob_tx,
+        limits: Limits::default(),
+        seq: 0,
+        recent_text: VecDeque::new(),
+        recent_img: VecDeque::new(),
+        recent_files: VecDeque::new(),
+        on_demand: HashMap::new(),
+        on_demand_order: VecDeque::new(),
+        pending_uploads: Vec::new(),
+        pending_acks: VecDeque::new(),
+    };
+    let mut attempt: u32 = 0;
     // Commands that arrived while disconnected (coalesced) and are replayed at
     // the head of the next connection's command stream.
     let mut offline = OfflineStash::default();
     let mut replay: VecDeque<Cmd> = VecDeque::new();
-    // Text clips sent but not yet acknowledged by the server. `ws::send` succeeding
-    // only means the bytes reached the kernel buffer: on a half-open socket (up to
-    // ~90s before the watchdog notices) they were recorded as "sent" and lost.
-    let mut pending_acks: VecDeque<(Instant, ClipEvent)> = VecDeque::new();
-    // Stale on-demand ciphertext files from a previous (crashed) run.
-    let _ = std::fs::remove_dir_all(state.data_dir.join("on-demand"));
+    // Stale on-demand ciphertext / half-downloaded inbound files from a previous
+    // (crashed) run.
+    let _ = std::fs::remove_dir_all(a.state.data_dir.join("on-demand"));
+    let _ = std::fs::remove_dir_all(a.state.data_dir.join("inbound"));
 
     // TCP+TLS+hello can otherwise hang for minutes on a black-holed address
     // (RDP/Wi-Fi change moved the LAN) with no watchdog yet running, and a user
@@ -1020,12 +1104,12 @@ pub async fn run(
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
     loop {
-        dlog!("ws", "connect: dialing {} (attempt #{attempt})", cfg.server_url);
+        dlog!("ws", "connect: dialing {} (attempt #{attempt})", a.cfg.server_url);
         let mut auth_rejected = false;
         let conn = tokio::select! {
             r = tokio::time::timeout(
                 CONNECT_TIMEOUT,
-                ws::connect(&cfg.server_url, pin, &cfg.device_id, &cfg.device_name, &cfg.token),
+                ws::connect(&a.cfg.server_url, pin, &a.cfg.device_id, &a.cfg.device_name, &a.cfg.token),
             ) => match r {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("연결 시간 초과 ({}초)", CONNECT_TIMEOUT.as_secs())),
@@ -1042,55 +1126,54 @@ pub async fn run(
                 replay.extend(offline.drain());
                 // The server rejects every plaintext clip while E2E is enforced, and
                 // that rejection used to be invisible: each copy showed as "sent".
-                if hello.e2e && key.is_none() {
+                if hello.e2e && a.key.is_none() {
                     dlog!("ws", "server enforces E2E but this device has no passphrase");
-                    emit.error("서버가 E2E 암호화를 요구하지만 이 기기에 패스프레이즈가 없습니다 — 복사한 내용이 동기화되지 않습니다. 설정에서 E2E 패스프레이즈를 입력하세요.".to_string());
+                    a.emit().error("서버가 E2E 암호화를 요구하지만 이 기기에 패스프레이즈가 없습니다 — 복사한 내용이 동기화되지 않습니다. 설정에서 E2E 패스프레이즈를 입력하세요.".to_string());
                 }
                 let mut e2e_reject_shown = false;
                 // Re-send recent unacknowledged text clips from the previous connection.
-                if !pending_acks.is_empty() {
+                if !a.pending_acks.is_empty() {
                     let now = Instant::now();
-                    let before = pending_acks.len();
-                    pending_acks.retain(|(t, _)| now.duration_since(*t) < ACK_RESEND_MAX_AGE);
-                    let stale = before - pending_acks.len();
+                    let before = a.pending_acks.len();
+                    a.pending_acks.retain(|(t, _)| now.duration_since(*t) < ACK_RESEND_MAX_AGE);
+                    let stale = before - a.pending_acks.len();
                     if stale > 0 {
                         dlog!("send", "dropping {stale} unacked text clip(s) older than {}s", ACK_RESEND_MAX_AGE.as_secs());
-                        emit.error(format!("서버 확인을 받지 못한 클립 {stale}개를 폐기했습니다 (연결 끊김 중 오래됨)"));
+                        a.emit().error(format!("서버 확인을 받지 못한 클립 {stale}개를 폐기했습니다 (연결 끊김 중 오래됨)"));
                     }
-                    for (_, ev) in &pending_acks {
+                    for (_, ev) in &a.pending_acks {
                         dlog!("send", "re-sending unacked text clip id={} seq={}", ev.id, ev.seq);
                         if ws::send(&mut sock, protocol::T_CLIP, ev).await.is_err() {
                             break; // the inner loop's recv will notice the dead socket
                         }
                     }
                 }
-                let threshold = hello.on_demand_threshold;
-                // The server's per-frame WS read limit (idx 17). A text/HTML clip
-                // whose JSON frame exceeds this is rejected by the server's read
-                // pump and tears the control connection down, silently losing the
-                // clip; send_text_clip refuses oversized text instead of sending a
-                // frame guaranteed to be dropped. 0 = unknown/unset => no cap.
-                let max_msg = hello.max_msg;
-                // Per-blob cap (0 = unknown). A file over it was advertised on demand,
-                // the recipient pulled, the server asked us, our PUT got 413 — and the
-                // recipient timed out 60s later. Refuse up front instead.
-                let blob_cap = hello.blob_cap;
+                // Server limits for this connection (idx 17): a text/HTML frame over
+                // `max_msg` would be rejected by the server's read pump and tear the
+                // control connection down, silently losing the clip; a file over
+                // `blob_cap` was advertised, pulled, PUT → 413, and the recipient
+                // timed out 60s later. Both are refused up front instead.
+                a.limits = Limits {
+                    on_demand_threshold: hello.on_demand_threshold,
+                    max_msg: hello.max_msg,
+                    blob_cap: hello.blob_cap,
+                };
                 dlog!(
                     "ws",
                     "connect: OK · pool={} pools={:?} on_demand_threshold={} roster={} device(s)",
                     hello.pool,
                     hello.pools,
-                    threshold,
+                    a.limits.on_demand_threshold,
                     hello.roster.len()
                 );
-                set_roster(&*emit, &roster, hello.roster.clone());
+                set_roster(a.emit(), &roster, hello.roster.clone());
                 {
                     let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
                     s.pool = hello.pool.clone();
                     s.pools = hello.pools.clone();
                     s.reconnecting = false;
                 }
-                set_connected(&*emit, &status, true);
+                set_connected(a.emit(), &status, true);
                 // Liveness watchdog: ping every WS_PING_EVERY and reconnect if no
                 // frame arrives within WS_WATCHDOG (the server pings every 30s).
                 // Catches a silently dead TCP link — RDP/network drop, suspend.
@@ -1099,50 +1182,37 @@ pub async fn run(
                 ping_at.tick().await;
                 let mut watchdog = tokio::time::interval(Duration::from_secs(15));
                 watchdog.tick().await;
-                // The OFF-LOOP blob result channel (blob_tx/blob_rx) is owned by
-                // the WHOLE run (declared before the reconnect loop) — see the
-                // idx 0 fix there. We poll blob_rx in this select! alongside
-                // ws::recv/ping/watchdog so the WS read half keeps flushing pongs
-                // while a (possibly 60s long-poll) transfer is in flight, AND so a
-                // transfer that started on a previous connection still delivers
-                // its result here instead of being silently dropped.
-                //
                 // idx 0 fix: re-advertise any uploads whose T_CLIP send failed on
                 // a prior (now-dead) connection. The blob bytes are already on the
                 // server; we just need to tell the peers about them on this fresh
                 // socket. Done before entering the select! so it can't be starved.
-                if !pending_uploads.is_empty() {
-                    let stash = std::mem::take(&mut pending_uploads);
+                if !a.pending_uploads.is_empty() {
+                    let stash = std::mem::take(&mut a.pending_uploads);
                     let mut requeue_failed = false;
                     for res in stash {
                         if requeue_failed {
                             // Socket already proven down this pass — keep the rest.
-                            pending_uploads.push(res);
+                            a.pending_uploads.push(res);
                             continue;
                         }
                         // Only Upload results are ever stashed (downloads/serves are
                         // not re-advertised).
-                        if let BlobResult::Upload { outcome, ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, err_via_error, echo_img_sha } = res {
-                                dlog!("send", "re-advertising pending upload seq={} blob_id={} on new connection", ev.seq, ev.blob_id);
-                                if ws::send(&mut sock, protocol::T_CLIP, &ev).await.is_err() {
-                                    dlog!("send", "re-advertise seq={}: ws::send FAILED — control channel down again", ev.seq);
-                                    requeue_failed = true;
-                                    pending_uploads.push(BlobResult::Upload {
-                                        outcome, ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, err_via_error, echo_img_sha,
-                                    });
-                                } else {
-                                    // idx 9: the clip finally went out — record the echo hash now.
-                                    if let Some(sha) = echo_img_sha { remember(&mut recent_img, sha); }
-                                    add_history(&hist, &ev.ts, hist_kind, "me", "out", &hist_preview, &hist_mime, hist_size, &ev.blob_id, &hist_name);
-                                    emit.clip(emit_json);
-                                }
+                        if let BlobResult::Upload { ev, .. } = &res {
+                            dlog!("send", "re-advertising pending upload seq={} blob_id={} on new connection", ev.seq, ev.blob_id);
+                            if ws::send(&mut sock, protocol::T_CLIP, ev).await.is_err() {
+                                dlog!("send", "re-advertise seq={}: ws::send FAILED — control channel down again", ev.seq);
+                                requeue_failed = true;
+                                a.pending_uploads.push(res);
+                            } else {
+                                a.record_upload(res);
+                            }
                         }
                     }
                     if requeue_failed {
                         // Don't even enter the select! on a socket we already know
                         // is dead; fall through to the reconnect/backoff path.
-                        emit.error("재연결 직후 제어 채널이 다시 끊겨 보류 중인 클립을 다음 연결에서 다시 시도합니다".to_string());
-                        set_connected(&*emit, &status, false);
+                        a.emit().error("재연결 직후 제어 채널이 다시 끊겨 보류 중인 클립을 다음 연결에서 다시 시도합니다".to_string());
+                        set_connected(a.emit(), &status, false);
                         attempt = attempt.saturating_add(1);
                         let delay = backoff_delay(attempt);
                         tokio::select! {
@@ -1153,6 +1223,11 @@ pub async fn run(
                         continue;
                     }
                 }
+                // The OFF-LOOP blob result channel (blob_rx) is polled in this
+                // select! alongside ws::recv/ping/watchdog so the WS read half keeps
+                // flushing pongs while a (possibly 60s long-poll) transfer is in
+                // flight, AND so a transfer that started on a previous connection
+                // still delivers its result here instead of being silently dropped.
                 let why: String = 'inner: loop {
                     tokio::select! {
                         _ = ping_at.tick() => {
@@ -1177,7 +1252,7 @@ pub async fn run(
                             None => { dlog!("engine", "run() return: command channel closed (host shutdown)"); return; }
                             Some(Cmd::LocalText { text, html }) => {
                                 let sha = sha_hex(text.as_bytes());
-                                if seen(&recent_text, &sha) {
+                                if seen(&a.recent_text, &sha) {
                                     dlog!("send", "LocalText SKIPPED (echo/dedup) sha={}", &sha[..16.min(sha.len())]);
                                     continue;
                                 }
@@ -1188,18 +1263,18 @@ pub async fn run(
                                 if exclude_flag.load(Ordering::Relaxed) {
                                     if let Some(reason) = privacy::classify(&text, &custom_res) {
                                         // Privacy filter: never sync; record locally + auto-purge.
-                                        let id = hist.lock().unwrap_or_else(|e| e.into_inner())
+                                        let id = a.hist().lock().unwrap_or_else(|e| e.into_inner())
                                             .add(&protocol::now_ts(), "text", "me", "out", &text, "text/plain", text.len() as i64, "", "")
                                             .unwrap_or(-1);
-                                        schedule_purge(hist.clone(), id, cfg.sensitive_ttl_secs);
+                                        schedule_purge(a.hist().clone(), id, a.cfg.sensitive_ttl_secs);
                                         dlog!("send", "text SKIPPED by privacy filter (reason={}) — recorded locally, not synced", reason.label());
-                                        emit.clip(serde_json::json!({"direction":"out","kind":"text","text":text,"sensitive":reason.label()}));
+                                        a.emit().clip(serde_json::json!({"direction":"out","kind":"text","text":text,"sensitive":reason.label()}));
                                         continue;
                                     }
                                 }
-                                match send_text_clip(&mut sock, &mut seq, &text, html.as_deref(), &key, current_targets(&state.targets), max_msg, &*emit, &hist, &mut recent_text).await {
+                                match a.send_text_clip(&mut sock, &text, html.as_deref()).await {
                                     SendOutcome::Down => break 'inner "텍스트 전송 실패 — 제어 채널 끊김".to_string(),
-                                    SendOutcome::Sent(ev) => track_ack(&mut pending_acks, ev),
+                                    SendOutcome::Sent(ev) => track_ack(&mut a.pending_acks, ev),
                                     SendOutcome::Skipped => {}
                                 }
                             }
@@ -1207,15 +1282,15 @@ pub async fn run(
                                 // idx 9: remember only on a successful send (inside
                                 // send_text_clip), so a failed manual send no longer
                                 // poisons the dedup ring against a later re-copy.
-                                match send_text_clip(&mut sock, &mut seq, &t, None, &key, current_targets(&state.targets), max_msg, &*emit, &hist, &mut recent_text).await {
+                                match a.send_text_clip(&mut sock, &t, None).await {
                                     SendOutcome::Down => break 'inner "텍스트 전송 실패 — 제어 채널 끊김".to_string(),
-                                    SendOutcome::Sent(ev) => track_ack(&mut pending_acks, ev),
+                                    SendOutcome::Sent(ev) => track_ack(&mut a.pending_acks, ev),
                                     SendOutcome::Skipped => {}
                                 }
                             }
                             Some(Cmd::LocalImage(img)) => {
                                 let sha = sha_hex(&img.rgba);
-                                if seen(&recent_img, &sha) {
+                                if seen(&a.recent_img, &sha) {
                                     dlog!("send", "LocalImage SKIPPED (echo/dedup) sha={}", &sha[..16.min(sha.len())]);
                                     continue;
                                 }
@@ -1225,25 +1300,25 @@ pub async fn run(
                                 // whose upload failed isn't silently swallowed.
                                 // Upload runs OFF the loop; the T_CLIP frame is emitted
                                 // from the blob_rx arm when the upload completes.
-                                spawn_image_clip(&mut seq, img, &key, current_targets(&state.targets), &http, &cfg, &state.data_dir, &blob_tx, sha, blob_cap);
+                                a.spawn_image_clip(img, sha);
                             }
                             Some(Cmd::SendFile(p)) => {
-                                send_file_clip(&mut seq, &p, &key, current_targets(&state.targets), threshold, &*emit, &http, &cfg, &blob_tx, &state.data_dir, blob_cap);
+                                a.send_file_clip(&p);
                             }
                             Some(Cmd::LocalFiles(files)) => {
                                 for p in files {
                                     // Skip a file we just placed on the clipboard from an inbound clip (echo).
-                                    if seen(&recent_files, &p) {
+                                    if seen(&a.recent_files, &p) {
                                         dlog!("send", "LocalFiles entry SKIPPED (echo) path={p}");
                                         continue;
                                     }
-                                    send_file_clip(&mut seq, &p, &key, current_targets(&state.targets), threshold, &*emit, &http, &cfg, &blob_tx, &state.data_dir, blob_cap);
+                                    a.send_file_clip(&p);
                                 }
                             }
                             Some(Cmd::SetPool(name)) => {
                                 if ws::send(&mut sock, protocol::T_SET_POOL, &protocol::SetPool { pool: name.clone() }).await.is_err() { break 'inner "풀 설정 전송 실패".to_string(); }
                                 let snap = { let mut s = status.lock().unwrap_or_else(|e| e.into_inner()); s.pool = name; s.clone() };
-                                emit.status(&snap);
+                                a.emit().status(&snap);
                             }
                         },
                         frame = ws::recv(&mut sock) => match frame {
@@ -1256,17 +1331,17 @@ pub async fn run(
                                     // Acks were dropped on the floor before: a `rejected`
                                     // (E2E enforced, bad blob id) looked exactly like success.
                                     if let Ok(ack) = serde_json::from_value::<protocol::Ack>(d) {
-                                        pending_acks.retain(|(_, ev)| ev.id != ack.id);
+                                        a.pending_acks.retain(|(_, ev)| ev.id != ack.id);
                                         if ack.status == "rejected" {
                                             dlog!("recv", "ack REJECTED id={} reason={}", ack.id, ack.message);
                                             match ack.message.as_str() {
                                                 "e2e_required" => {
                                                     if !e2e_reject_shown {
                                                         e2e_reject_shown = true;
-                                                        emit.error("서버가 클립을 거부했습니다: E2E 암호화가 필요합니다 — 설정에서 E2E 패스프레이즈를 입력하세요".to_string());
+                                                        a.emit().error("서버가 클립을 거부했습니다: E2E 암호화가 필요합니다 — 설정에서 E2E 패스프레이즈를 입력하세요".to_string());
                                                     }
                                                 }
-                                                other => emit.error(format!("서버가 클립을 거부했습니다 ({other})")),
+                                                other => a.emit().error(format!("서버가 클립을 거부했습니다 ({other})")),
                                             }
                                         } else {
                                             dlog!("recv", "ack id={} status={}", ack.id, ack.status);
@@ -1282,20 +1357,20 @@ pub async fn run(
                                             // start-time snapshot and the host may have changed
                                             // other fields since (settings toggles, passphrase).
                                             // Saving the snapshot whole would silently revert them.
-                                            match Config::update(&cfg_path, &cfg, |c| c.token = tr.token.clone()) {
-                                                Ok(_) => emit.error("토큰 회전 — 새 인증 토큰 저장됨".to_string()),
+                                            match Config::update(&cfg_path, &a.cfg, |c| c.token = tr.token.clone()) {
+                                                Ok(_) => a.emit().error("토큰 회전 — 새 인증 토큰 저장됨".to_string()),
                                                 Err(e) => {
                                                     dlog!("ws", "token_rotate: config save FAILED: {e:#}");
-                                                    emit.error(format!("토큰 회전 저장 실패: {e}"));
+                                                    a.emit().error(format!("토큰 회전 저장 실패: {e}"));
                                                 }
                                             }
                                             // This run reconnects with the new token regardless.
-                                            cfg.token = tr.token;
+                                            a.cfg.token = tr.token;
                                         }
                                     }
                                 } else {
                                     dlog!("ws", "recv: frame t={t}");
-                                    handle_frame(t, d, &key, &pull, &http, &cfg, &*emit, &state, &hist, &roster, &mut recent_text, &mut on_demand, &blob_tx).await;
+                                    a.handle_frame(t, d);
                                 }
                             }
                             Ok(None) => break 'inner "서버가 연결을 종료함".to_string(),
@@ -1309,52 +1384,39 @@ pub async fn run(
                                 // Same content re-advertised while the earlier hold is
                                 // still waiting: keep the old hold (dropping the new one
                                 // removes only its own uniquely-named file).
-                                if on_demand.contains_key(&ev.blob_id) {
-                                    drop(hold);
-                                } else {
-                                    hold_on_demand(&mut on_demand, &mut on_demand_order, ev.blob_id.clone(), hold);
-                                }
+                                a.hold(ev.blob_id.clone(), hold);
                                 dlog!("send", "file seq={} name={} blob_id={} advertised on-demand → control channel", ev.seq, hist_name, ev.blob_id);
-                                if ws::send(&mut sock, protocol::T_CLIP, &ev).await.is_err() {
+                                let res = BlobResult::Upload {
+                                    outcome: Ok(()), ev, hist_kind, hist_preview: hist_name.clone(), hist_mime, hist_size, hist_name,
+                                    emit_json, err_via_error: false, echo_img_sha: None,
+                                };
+                                let BlobResult::Upload { ev, .. } = &res else { unreachable!() };
+                                if ws::send(&mut sock, protocol::T_CLIP, ev).await.is_err() {
                                     // The hold is in place; only the advertisement is lost.
                                     // Re-advertise on the next connection like an upload.
-                                    pending_uploads.push(BlobResult::Upload {
-                                        outcome: Ok(()), ev, hist_kind, hist_preview: hist_name.clone(), hist_mime, hist_size, hist_name,
-                                        emit_json, err_via_error: false, echo_img_sha: None,
-                                    });
+                                    a.pending_uploads.push(res);
                                     break 'inner "파일 전송 실패 — 제어 채널 끊김(보류 후 재연결 시 재전송)".to_string();
                                 }
-                                add_history(&hist, &ev.ts, hist_kind, "me", "out", &hist_name, &hist_mime, hist_size, &ev.blob_id, &hist_name);
-                                emit.clip(emit_json);
+                                a.record_upload(res);
                             }
-                            BlobResult::Upload { outcome, ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, err_via_error, echo_img_sha } => {
-                                match outcome {
-                                    Ok(()) => {
-                                        dlog!("send", "upload done seq={} blob_id={} → control channel", ev.seq, ev.blob_id);
-                                        if ws::send(&mut sock, protocol::T_CLIP, &ev).await.is_err() {
-                                            // idx 0 fix: the upload completed (bytes are on the
-                                            // server) but the control channel just died before we
-                                            // could advertise. Do NOT drop the clip — stash it so
-                                            // the next connection re-advertises it (history/emit
-                                            // are recorded only after a successful advertise).
-                                            dlog!("send", "upload done seq={}: ws::send FAILED — stashing for re-advertise on reconnect", ev.seq);
-                                            pending_uploads.push(BlobResult::Upload {
-                                                outcome: Ok(()),
-                                                ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, err_via_error, echo_img_sha,
-                                            });
-                                            break 'inner "클립 전송 실패 — 제어 채널 끊김(보류 후 재연결 시 재전송)".to_string();
-                                        }
-                                        // idx 9: record the echo-dedup hash only now that the
-                                        // clip actually went on the wire (images only).
-                                        if let Some(sha) = echo_img_sha { remember(&mut recent_img, sha); }
-                                        add_history(&hist, &ev.ts, hist_kind, "me", "out", &hist_preview, &hist_mime, hist_size, &ev.blob_id, &hist_name);
-                                        emit.clip(emit_json);
-                                    }
-                                    Err((_class, msg)) => {
-                                        // Blob-channel failure (not the control channel) — surface and drop.
-                                        if err_via_error { emit.error(msg); } else { emit.notify("CopySync", &msg); }
-                                    }
+                            res @ BlobResult::Upload { outcome: Ok(()), .. } => {
+                                let BlobResult::Upload { ev, .. } = &res else { unreachable!() };
+                                dlog!("send", "upload done seq={} blob_id={} → control channel", ev.seq, ev.blob_id);
+                                if ws::send(&mut sock, protocol::T_CLIP, ev).await.is_err() {
+                                    // idx 0 fix: the upload completed (bytes are on the
+                                    // server) but the control channel just died before we
+                                    // could advertise. Do NOT drop the clip — stash it so
+                                    // the next connection re-advertises it (history/emit
+                                    // are recorded only after a successful advertise).
+                                    dlog!("send", "upload done seq={}: ws::send FAILED — stashing for re-advertise on reconnect", ev.seq);
+                                    a.pending_uploads.push(res);
+                                    break 'inner "클립 전송 실패 — 제어 채널 끊김(보류 후 재연결 시 재전송)".to_string();
                                 }
+                                a.record_upload(res);
+                            }
+                            BlobResult::Upload { outcome: Err((_class, msg)), err_via_error, .. } => {
+                                // Blob-channel failure (not the control channel) — surface and drop.
+                                if err_via_error { a.emit().error(msg); } else { a.emit().notify("CopySync", &msg); }
                             }
                             BlobResult::Serve { id, ok } => {
                                 if ok {
@@ -1362,9 +1424,7 @@ pub async fn run(
                                     // Drop the served hold so the map (full file-sized ciphertext for
                                     // E2E) can't grow without bound (the leak fix). Only on success,
                                     // so a failed upload can still be retried on a later request.
-                                    if on_demand.remove(&id).is_some() {
-                                        on_demand_order.retain(|k| k != &id);
-                                    }
+                                    a.release_hold(&id);
                                 }
                             }
                             BlobResult::Download { outcome, ev } => match outcome {
@@ -1372,23 +1432,21 @@ pub async fn run(
                                 // (bad image decode, unexpected bytes) must not unwind
                                 // the whole engine actor. catch_unwind around the sync
                                 // apply so a panic is logged + the frame skipped.
-                                Ok(data) => {
-                                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        apply_blob(ev, data, &key, &*emit, &state, &hist, &downloads, &mut recent_img, &mut recent_files)
-                                    }));
+                                Ok(prep) => {
+                                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.apply_blob(ev, prep)));
                                     if r.is_err() {
                                         dlog!("recv", "apply_blob PANICKED — inbound blob skipped (engine kept alive)");
-                                        emit.error("받은 파일 처리 중 내부 오류 — 이 항목만 건너뜁니다".to_string());
+                                        a.emit().error("받은 파일 처리 중 내부 오류 — 이 항목만 건너뜁니다".to_string());
                                     }
                                 }
-                                Err((_class, msg)) => emit.notify("CopySync", &msg),
+                                Err((_class, msg)) => a.emit().notify("CopySync", &msg),
                             },
                         }
                     }
                 };
                 dlog!("ws", "disconnect: {why}");
-                emit.error(format!("연결 종료 — {why} · 자동 재연결 시도"));
-                set_connected(&*emit, &status, false);
+                a.emit().error(format!("연결 종료 — {why} · 자동 재연결 시도"));
+                set_connected(a.emit(), &status, false);
             }
             Err(e) => {
                 eprintln!("connect failed: {e}");
@@ -1399,9 +1457,9 @@ pub async fn run(
                         // retired token; it only spams the server. Say what is wrong
                         // and back off for a long time (a manual 재연결 still works).
                         auth_rejected = true;
-                        emit.error("서버가 이 기기의 인증을 거부했습니다 — 토큰이 만료되었거나 서버에서 기기가 삭제되었습니다. 설정 → 기기 페어링에서 다시 페어링하세요. (5분 후 자동 재시도)".to_string());
+                        a.emit().error("서버가 이 기기의 인증을 거부했습니다 — 토큰이 만료되었거나 서버에서 기기가 삭제되었습니다. 설정 → 기기 페어링에서 다시 페어링하세요. (5분 후 자동 재시도)".to_string());
                     }
-                    _ => emit.error(format!("연결 실패 — 재시도 중: {e}")),
+                    _ => a.emit().error(format!("연결 실패 — 재시도 중: {e}")),
                 }
             }
         }
@@ -1416,8 +1474,8 @@ pub async fn run(
             s.reconnecting = true;
             s.clone()
         };
-        emit.status(&snap);
-        emit.reconnect(format!("{attempt}회 · {}초 후 재시도", delay.as_secs().max(1)));
+        a.emit().status(&snap);
+        a.emit().reconnect(format!("{attempt}회 · {}초 후 재시도", delay.as_secs().max(1)));
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = reconnect.notified() => {}
@@ -1431,7 +1489,7 @@ pub async fn run(
 
 /// Reconnect backoff: 1, 2, 4, 8, 16, 30, 30… seconds, plus a little jitter so
 /// many clients don't retry in lockstep.
-fn backoff_delay(attempt: u32) -> Duration {
+pub fn backoff_delay(attempt: u32) -> Duration {
     let secs = (1u64 << attempt.min(5)).min(30);
     let jitter = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1482,26 +1540,18 @@ fn apply_presence(emit: &dyn Emitter, roster: &Arc<Mutex<Vec<RosterDevice>>>, p:
 
 // ----------------------------------------------------------------- outbound
 
-#[allow(clippy::too_many_arguments)]
-async fn send_text_clip(
-    sock: &mut ws::Ws,
-    seq: &mut u64,
-    text: &str,
-    html: Option<&str>,
-    key: &Option<(Vec<u8>, String)>,
-    targets: Targets,
-    max_msg: i64,
-    emit: &dyn Emitter,
-    hist: &Arc<Mutex<History>>,
-    recent_text: &mut Dedup,
-) -> SendOutcome {
-    *seq += 1;
+impl Actor {
+/// Build, size-check and send one text/HTML clip on the control channel.
+async fn send_text_clip(&mut self, sock: &mut ws::Ws, text: &str, html: Option<&str>) -> SendOutcome {
+    let seq = self.next_seq();
+    let max_msg = self.limits.max_msg;
+    let emit: &dyn Emitter = &*self.emit;
     let ev = match ClipEvent::new_text(
-        *seq,
+        seq,
         text,
         html,
-        key.as_ref().map(|(k, i)| (k.as_slice(), i.as_str())),
-        targets,
+        self.key.as_ref().map(|(k, i)| (k.as_slice(), i.as_str())),
+        current_targets(&self.state.targets),
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -1519,7 +1569,7 @@ async fn send_text_clip(
     let encoded = match crate::encode(protocol::T_CLIP, &ev) {
         Ok(b) => b,
         Err(e) => {
-            dlog!("send", "text seq={}: frame encode FAILED — not sent: {e}", *seq);
+            dlog!("send", "text seq={}: frame encode FAILED — not sent: {e}", seq);
             emit.error(format!("텍스트 클립 인코딩 실패 — 전송 안 함: {e}"));
             return SendOutcome::Skipped;
         }
@@ -1528,7 +1578,7 @@ async fn send_text_clip(
         dlog!(
             "send",
             "text seq={}: frame {}B exceeds server limit {}B — refusing (would drop connection)",
-            *seq, encoded.len(), max_msg
+            seq, encoded.len(), max_msg
         );
         emit.error(format!(
             "텍스트가 서버 전송 한도({}KB)를 초과하여 동기화하지 않았습니다 ({}KB)",
@@ -1540,21 +1590,34 @@ async fn send_text_clip(
     dlog!(
         "send",
         "text seq={} size={}B frame={}B hash={} html={} → control channel",
-        *seq, text.len(), encoded.len(), &sha_hex(text.as_bytes())[..16], html.is_some()
+        seq, text.len(), encoded.len(), &sha_hex(text.as_bytes())[..16], html.is_some()
     );
     if ws::send(sock, protocol::T_CLIP, &ev).await.is_err() {
-        dlog!("send", "text seq={}: ws::send FAILED — control channel down", *seq);
+        dlog!("send", "text seq={}: ws::send FAILED — control channel down", seq);
         return SendOutcome::Down;
     }
     // idx 9: remember the hash ONLY after the clip actually went on the wire. The
     // early `Skipped` branches above (E2E/build, encode, max_msg refusal) must NOT
     // poison the echo ring, so an immediate re-copy of the same text that
     // previously failed to send is not silently suppressed.
-    remember(recent_text, sha_hex(text.as_bytes()));
-    add_history(hist, &ev.ts, "text", "me", "out", text, "text/plain", text.len() as i64, "", "");
+    remember(&mut self.recent_text, sha_hex(text.as_bytes()));
+    add_history(&self.state.hist, &ev.ts, "text", "me", "out", text, "text/plain", text.len() as i64, "", "");
     emit.clip(serde_json::json!({"direction":"out","kind":"text","text":text}));
     SendOutcome::Sent(ev)
 }
+
+/// A successfully advertised upload/on-demand hold: record its history row,
+/// echo hash and host event. Only `BlobResult::Upload` is ever passed here.
+fn record_upload(&mut self, res: BlobResult) {
+    if let BlobResult::Upload { ev, hist_kind, hist_preview, hist_mime, hist_size, hist_name, emit_json, echo_img_sha, .. } = res {
+        // idx 9: the clip finally went out — record the echo hash now (images only).
+        if let Some(sha) = echo_img_sha { remember(&mut self.recent_img, sha); }
+        add_history(self.hist(), &ev.ts, hist_kind, "me", "out", &hist_preview, &hist_mime, hist_size, &ev.blob_id, &hist_name);
+        self.emit().clip(emit_json);
+    }
+}
+}
+
 
 /// Remember a sent text clip until the server acks it (bounded).
 fn track_ack(pending: &mut VecDeque<(Instant, ClipEvent)>, ev: ClipEvent) {
@@ -1617,43 +1680,36 @@ fn prune_dir(dir: &Path, max_files: usize, max_bytes: u64) {
 /// payload, so no network is needed to know them); the actual `put_blob` runs in a
 /// detached task and reports back via `blob_tx`, where the loop emits the `T_CLIP`
 /// frame. Returns immediately so the loop keeps polling `ws::recv` (pongs flow).
-#[allow(clippy::too_many_arguments)]
-fn spawn_image_clip(
-    seq: &mut u64,
-    img: Image,
-    key: &Option<(Vec<u8>, String)>,
-    targets: Targets,
-    http: &reqwest::Client,
-    cfg: &Config,
-    data_dir: &Path,
-    blob_tx: &UnboundedSender<BlobResult>,
-    echo_sha: String, // idx 9: remembered for echo-dedup only on a successful upload
-    blob_cap: i64,
-) {
-    *seq += 1;
-    let seq_no = *seq;
-    let key = key.clone();
-    let data_dir = data_dir.to_path_buf();
-    let (client, base, token) = (http.clone(), cfg.server_url.clone(), cfg.token.clone());
-    let tx = blob_tx.clone();
+impl Actor {
+/// `echo_sha` (idx 9) is remembered for echo-dedup only on a successful upload.
+fn spawn_image_clip(&mut self, img: Image, echo_sha: String) {
+    let seq_no = self.next_seq();
+    let key = self.key.clone();
+    let targets = self.targets();
+    let blob_cap = self.limits.blob_cap;
+    let data_dir = self.state.data_dir.clone();
+    let (client, base, token) = self.blob_auth(&self.http);
+    let tx = self.blob_tx.clone();
     tokio::spawn(async move {
         let _permit = UPLOAD_SEM.acquire().await;
         // PNG encode (hundreds of ms for a 4K screenshot) + E2E seal + disk cache
         // ran on the actor before, starving ws::recv of pongs. Now on a worker.
-        let enc_meta = key.as_ref().map(|(_, kid)| EncMeta { alg: e2e::ALG.into(), key_id: kid.clone(), nonce: String::new() });
         let e2e_on = key.is_some();
-        let prepared = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, String), String> {
+        let prepared = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, String, Option<EncMeta>), String> {
             let png = clipboard::encode_png(&img).map_err(|e| format!("이미지 PNG 인코딩 실패 — 전송 안 함: {e}"))?;
             if blob_cap > 0 && png.len() as i64 > blob_cap {
                 return Err(format!("이미지가 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, png.len() >> 20));
             }
             let preview = cache_outbound_image(&data_dir, &png).unwrap_or_else(|| "(클립보드 이미지)".into());
             let png_len = png.len() as i64;
+            // The AEAD format depends on the encoded size (chunked above CHUNKED_MIN).
+            let alg = e2e::alg_for(png.len() as u64);
+            let enc_meta = key.as_ref().map(|(_, kid)| EncMeta { alg: alg.into(), key_id: kid.clone(), nonce: String::new() });
             let payload = match &key {
-                Some((k, _)) => e2e::seal(k, &png).map_err(|e| format!("이미지 E2E 암호화 실패 — 전송 안 함: {e}"))?,
+                Some((k, _)) => e2e::seal_any(k, alg, &png).map_err(|e| format!("이미지 E2E 암호화 실패 — 전송 안 함: {e}"))?,
                 None => png,
             };
-            Ok((payload, png_len, preview))
+            Ok((payload, png_len, preview, enc_meta))
         })
         .await;
         let stub = |msg: String| BlobResult::Upload {
@@ -1662,7 +1718,7 @@ fn spawn_image_clip(
             hist_kind: "image", hist_preview: String::new(), hist_mime: String::new(), hist_size: 0,
             hist_name: "clipboard.png".into(), emit_json: serde_json::Value::Null, err_via_error: true, echo_img_sha: None,
         };
-        let (payload, png_len, preview) = match prepared {
+        let (payload, png_len, preview, enc_meta) = match prepared {
             Ok(Ok(v)) => v,
             Ok(Err(msg)) => { dlog!("send", "image prepare FAILED: {msg}"); let _ = tx.send(stub(msg)); return; }
             Err(e) => { let _ = tx.send(stub(format!("이미지 준비 작업 실패: {e}"))); return; }
@@ -1713,20 +1769,9 @@ fn spawn_image_clip(
 /// under [`UPLOAD_SEM`]. On-demand files come back as a [`BlobResult::Advertise`]
 /// (the loop inserts the hold and sends the small advertisement frame); eager
 /// files are uploaded by the worker and come back as [`BlobResult::Upload`].
-#[allow(clippy::too_many_arguments)]
-fn send_file_clip(
-    seq: &mut u64,
-    path: &str,
-    key: &Option<(Vec<u8>, String)>,
-    targets: Targets,
-    threshold: i64,
-    emit: &dyn Emitter,
-    http: &reqwest::Client,
-    cfg: &Config,
-    blob_tx: &UnboundedSender<BlobResult>,
-    data_dir: &Path,
-    blob_cap: i64,
-) {
+fn send_file_clip(&mut self, path: &str) {
+    let emit = self.emit();
+    let (threshold, blob_cap) = (self.limits.on_demand_threshold, self.limits.blob_cap);
     let p = Path::new(path);
     let meta = match std::fs::metadata(p) {
         Ok(m) => m,
@@ -1749,17 +1794,17 @@ fn send_file_clip(
     dlog!(
         "send",
         "file path={path} name={name} mime={mime} size={size}B on_demand={on_demand_mode} e2e={}",
-        key.is_some()
+        self.key.is_some()
     );
 
-    *seq += 1;
-    let seq_no = *seq;
-    let key = key.clone();
-    let enc_meta = key.as_ref().map(|(_, kid)| EncMeta { alg: e2e::ALG.into(), key_id: kid.clone(), nonce: String::new() });
+    let seq_no = self.next_seq();
+    let key = self.key.clone();
+    let targets = self.targets();
+    let enc_meta = self.enc_meta(size as u64);
     let p = p.to_path_buf();
-    let data_dir = data_dir.to_path_buf();
-    let (client, base, token) = (http.clone(), cfg.server_url.clone(), cfg.token.clone());
-    let tx = blob_tx.clone();
+    let data_dir = self.state.data_dir.clone();
+    let (client, base, token) = self.blob_auth(&self.http);
+    let tx = self.blob_tx.clone();
     let emit_json = serde_json::json!({"direction":"out","kind":kind,"name":name,"size":size,"onDemand":on_demand_mode});
     let fail = {
         let name = name.clone();
@@ -1778,6 +1823,12 @@ fn send_file_clip(
             let _permit = UPLOAD_SEM.acquire().await;
             let prepared = tokio::task::spawn_blocking(move || -> Result<(Hold, String), String> {
                 match &key {
+                    Some((k, _)) if size as u64 > e2e::CHUNKED_MIN => {
+                        // Chunked AEAD streamed straight into the parked file: the
+                        // plaintext is never read whole, the ciphertext never built in RAM.
+                        let (path, sha) = park_sealed_stream(k, &p, &data_dir)?;
+                        Ok((Hold::SealedFile(path), sha))
+                    }
                     Some((k, _)) => {
                         let data = std::fs::read(&p).map_err(|e| format!("읽기 실패: {e}"))?;
                         let ct = e2e::seal(k, &data).map_err(|e| format!("파일 E2E 암호화 실패 — 전송 안 함: {e}"))?;
@@ -1814,30 +1865,62 @@ fn send_file_clip(
     } else {
         // Eager: a worker reads + seals, builds the event from the payload's own
         // hash, uploads, and reports back; the loop then sends the T_CLIP frame.
+        // Above CHUNKED_MIN the payload stays on disk end to end: chunked-sealed
+        // into a parked file (E2E) or hashed in place (plaintext), then streamed
+        // by put_blob_file — a 2 GB file no longer needs 2–4 GB of RAM.
         tokio::spawn(async move {
             let _permit = UPLOAD_SEM.acquire().await;
-            let prepared = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-                let data = std::fs::read(&p).map_err(|e| format!("읽기 실패: {e}"))?;
-                match &key {
-                    Some((k, _)) => e2e::seal(k, &data).map_err(|e| format!("파일 E2E 암호화 실패 — 전송 안 함: {e}")),
-                    None => Ok(data),
+            let prepared = tokio::task::spawn_blocking(move || -> Result<EagerSrc, String> {
+                let big = size as u64 > e2e::CHUNKED_MIN;
+                match (&key, big) {
+                    (Some((k, _)), true) => {
+                        let (path, sha) = park_sealed_stream(k, &p, &data_dir)?;
+                        Ok(EagerSrc::File { path, sha, temp: true })
+                    }
+                    (Some((k, _)), false) => {
+                        let data = std::fs::read(&p).map_err(|e| format!("읽기 실패: {e}"))?;
+                        Ok(EagerSrc::Mem(e2e::seal(k, &data).map_err(|e| format!("파일 E2E 암호화 실패 — 전송 안 함: {e}"))?))
+                    }
+                    (None, true) => {
+                        let sha = file_sha_hex(&p).map_err(|e| format!("읽기 실패: {e}"))?;
+                        Ok(EagerSrc::File { path: p, sha, temp: false })
+                    }
+                    (None, false) => Ok(EagerSrc::Mem(std::fs::read(&p).map_err(|e| format!("읽기 실패: {e}"))?)),
                 }
             })
             .await;
-            let payload = match prepared {
+            let src = match prepared {
                 Ok(Ok(v)) => v,
                 Ok(Err(msg)) => { dlog!("send", "eager prepare FAILED seq={seq_no}: {msg}"); let _ = tx.send(fail(msg)); return; }
                 Err(e) => { let _ = tx.send(fail(format!("파일 준비 작업 실패: {e}"))); return; }
             };
+            let (blob_id, sha256, payload_len) = match &src {
+                EagerSrc::Mem(v) => (blob::blob_id(v), sha_hex(v), v.len() as u64),
+                EagerSrc::File { path, sha, .. } => (
+                    format!("sha256:{sha}"),
+                    sha.clone(),
+                    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                ),
+            };
             let ev = ClipEvent {
                 id: protocol::new_id(), seq: seq_no, ts: protocol::now_ts(),
-                mime: vec![mime.clone()], name: name.clone(), blob_id: blob::blob_id(&payload), size,
-                sha256: sha_hex(&payload), targets, enc: enc_meta,
+                mime: vec![mime.clone()], name: name.clone(), blob_id, size,
+                sha256, targets, enc: enc_meta,
                 ..Default::default()
             };
-            dlog!("blob", "file upload: {}B payload seq={seq_no}", payload.len());
-            let outcome = match blob::put_blob(&client, &base, &token, payload).await {
-                Ok(b) => { dlog!("blob", "file upload OK: blob_id={b}"); Ok(()) }
+            dlog!("blob", "file upload: {payload_len}B payload seq={seq_no} streamed={}", matches!(src, EagerSrc::File { .. }));
+            let put = match src {
+                EagerSrc::Mem(v) => blob::put_blob(&client, &base, &token, v).await.map(|_| ()),
+                EagerSrc::File { path, temp, .. } => {
+                    let r = blob::put_blob_file(&client, &base, &token, &path, &ev.blob_id).await;
+                    if temp {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    r
+                }
+            };
+            let outcome = match put {
+                Ok(()) => { dlog!("blob", "file upload OK: blob_id={}", ev.blob_id); Ok(()) }
                 Err(e) => {
                     let class = classify_blob_err(&e);
                     dlog!("blob", "file upload FAILED ({class}): {e}");
@@ -1860,6 +1943,8 @@ fn send_file_clip(
     }
 }
 
+}
+
 /// Write on-demand ciphertext to `data_dir/on-demand/<sha>.<rand>` so the hold
 /// does not pin the whole file in RAM. The name is unique per hold: two holds for
 /// the same content (re-advertised before the first was served) must not share a
@@ -1880,6 +1965,68 @@ fn park_sealed(data_dir: &Path, sha: &str, ct: &[u8]) -> Option<PathBuf> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Some(path)
+}
+
+/// Where an eager upload's bytes come from (see `send_file_clip`).
+enum EagerSrc {
+    Mem(Vec<u8>),
+    /// A file whose sha256 is already known; `temp` = a parked ciphertext file
+    /// this upload owns and deletes afterwards.
+    File { path: PathBuf, sha: String, temp: bool },
+}
+
+/// `std::io::Write` adaptor that hashes everything it forwards.
+struct HashWriter<W: std::io::Write> {
+    w: W,
+    h: Sha256,
+}
+
+impl<W: std::io::Write> std::io::Write for HashWriter<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.w.write(b)?;
+        self.h.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.flush()
+    }
+}
+
+/// Chunked-AEAD seal `src` straight into a parked file under
+/// `data_dir/on-demand/`, hashing the ciphertext on the way (the blob id).
+/// Constant memory; returns `(parked path, ciphertext sha256 hex)`.
+fn park_sealed_stream(key: &[u8], src: &Path, data_dir: &Path) -> Result<(PathBuf, String), String> {
+    let dir = data_dir.join("on-demand");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("임시 폴더 생성 실패: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = dir.join(format!("{}.sealing", protocol::new_id()));
+    let mut input = std::fs::File::open(src).map_err(|e| format!("읽기 실패: {e}"))?;
+    let out = std::fs::File::create(&tmp).map_err(|e| format!("임시 파일 생성 실패: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let mut w = HashWriter { w: std::io::BufWriter::new(out), h: Sha256::new() };
+    let sealed = e2e::seal_stream(key, &mut input, &mut w).and_then(|_| {
+        use std::io::Write;
+        w.flush().map_err(Into::into)
+    });
+    if let Err(e) = sealed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("파일 E2E 암호화 실패 — 전송 안 함: {e}"));
+    }
+    let sha = hex::encode(w.h.finalize());
+    let path = dir.join(format!("{sha}.{}", protocol::new_id()));
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("임시 파일 이름 변경 실패: {e}")
+    })?;
+    Ok((path, sha))
 }
 
 /// `dir/name`, or `dir/name (1).ext`, `(2)`… if that already exists.
@@ -1986,22 +2133,10 @@ fn file_sha_hex(p: &Path) -> std::io::Result<String> {
 /// download OFF the loop (so `ws::recv` keeps being polled and pongs flow during
 /// the server's up-to-60s on-demand long-poll); a `blob_request` likewise spawns
 /// its `put_blob` upload off the loop. Text clips (no network) are applied inline.
-#[allow(clippy::too_many_arguments)]
-async fn handle_frame(
-    t: String,
-    d: serde_json::Value,
-    key: &Option<(Vec<u8>, String)>,
-    pull: &reqwest::Client,
-    http: &reqwest::Client,
-    cfg: &Config,
-    emit: &dyn Emitter,
-    state: &EngineState,
-    hist: &Arc<Mutex<History>>,
-    roster: &Arc<Mutex<Vec<RosterDevice>>>,
-    recent_text: &mut Dedup,
-    on_demand: &mut HashMap<String, Hold>,
-    blob_tx: &UnboundedSender<BlobResult>,
-) {
+impl Actor {
+fn handle_frame(&mut self, t: String, d: serde_json::Value) {
+    let emit = self.emit.clone();
+    let emit = &*emit;
     match t.as_str() {
         protocol::T_CLIP => {
             match serde_json::from_value::<ClipEvent>(d) {
@@ -2011,11 +2146,35 @@ async fn handle_frame(
                         // Download off the loop; the loop applies the bytes when the
                         // BlobResult::Download arrives (see apply_blob).
                         dlog!("recv", "blob pull spawn: blob_id={} ({}B advertised)", ev.blob_id, ev.size);
-                        let (client, base, token) = (pull.clone(), cfg.server_url.clone(), cfg.token.clone());
-                        let tx = blob_tx.clone();
+                        let (client, base, token) = self.blob_auth(&self.pull);
+                        let tx = self.blob_tx.clone();
+                        let key = self.key.clone();
+                        let is_image = ev.mime.first().map(|m| m.starts_with("image/")).unwrap_or(false);
+                        // Large non-image files stream disk-to-disk (download →
+                        // chunked decrypt → rename into Downloads); images must be
+                        // decoded from memory anyway.
+                        let to_file = !is_image && ev.size as u64 > e2e::CHUNKED_MIN;
+                        let inbound_dir = self.state.data_dir.join("inbound");
                         tokio::spawn(async move {
-                            let outcome = match blob::get_blob(&client, &base, &token, &ev.blob_id).await {
-                                Ok(d) => { dlog!("recv", "blob pull OK: {}B", d.len()); Ok(d) }
+                            let enc = ev.enc.clone();
+                            let bid = ev.blob_id.clone();
+                            let pulled: Result<InboundSrc, anyhow::Error> = if to_file {
+                                let _ = tokio::fs::create_dir_all(&inbound_dir).await;
+                                let tmp = inbound_dir.join(format!("{}.{}", bid.trim_start_matches("sha256:"), protocol::new_id()));
+                                blob::get_blob_to_file(&client, &base, &token, &bid, &tmp).await.map(|n| InboundSrc::File(tmp, n))
+                            } else {
+                                blob::get_blob(&client, &base, &token, &bid).await.map(InboundSrc::Mem)
+                            };
+                            let outcome = match pulled {
+                                Ok(src) => {
+                                    dlog!("recv", "blob pull OK: {}B (to_file={to_file})", src.len());
+                                    // Decrypt + image decode here (a worker), not on the actor:
+                                    // a 30 MB PNG decode stalled ws::recv for its duration.
+                                    match tokio::task::spawn_blocking(move || prepare_inbound(src, enc, &key, is_image, &bid)).await {
+                                        Ok(r) => r,
+                                        Err(e) => Err(("permanent", format!("받은 파일 처리 작업 실패: {e}"))),
+                                    }
+                                }
                                 Err(e) => {
                                     let class = classify_blob_err(&e);
                                     dlog!("recv", "blob pull FAILED ({class}) blob_id={}: {e}", ev.blob_id);
@@ -2030,9 +2189,7 @@ async fn handle_frame(
                         // logs + is skipped instead of unwinding the engine actor.
                         // (handle_incoming_text is fully synchronous — no await — so it
                         // is safe to catch_unwind around.)
-                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handle_incoming_text(ev, key, cfg, emit, state, hist, recent_text)
-                        }));
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle_incoming_text(ev)));
                         if r.is_err() {
                             dlog!("recv", "handle_incoming_text PANICKED — inbound clip skipped (engine kept alive)");
                             emit.error("받은 클립 처리 중 내부 오류 — 이 항목만 건너뜁니다".to_string());
@@ -2044,7 +2201,7 @@ async fn handle_frame(
         }
         protocol::T_BLOB_REQUEST => {
             if let Ok(br) = serde_json::from_value::<BlobRequest>(d) {
-                if let Some(hold) = on_demand.get(&br.id) {
+                if let Some(hold) = self.on_demand.get(&br.id) {
                     dlog!("blob", "blob_request: serving held blob id={}", br.id);
                     // Read + upload entirely OFF the loop (a multi-GB on-demand file
                     // used to be read here, on the actor). The hold is dropped from
@@ -2053,8 +2210,8 @@ async fn handle_frame(
                         Hold::Sealed(b) => Ok(b.clone()),
                         Hold::SealedFile(p) | Hold::Plain(p) => Err(p.clone()),
                     };
-                    let (client, base, token) = (http.clone(), cfg.server_url.clone(), cfg.token.clone());
-                    let tx = blob_tx.clone();
+                    let (client, base, token) = self.blob_auth(&self.http);
+                    let tx = self.blob_tx.clone();
                     let id = br.id.clone();
                     tokio::spawn(async move {
                         let _permit = UPLOAD_SEM.acquire().await;
@@ -2088,61 +2245,146 @@ async fn handle_frame(
         }
         protocol::T_ROSTER => {
             if let Ok(r) = serde_json::from_value::<Roster>(d) {
-                set_roster(emit, roster, r.devices);
+                set_roster(emit, &self.state.roster, r.devices);
             }
         }
         protocol::T_PRESENCE => {
             if let Ok(p) = serde_json::from_value::<Presence>(d) {
-                apply_presence(emit, roster, p);
+                apply_presence(emit, &self.state.roster, p);
             }
         }
         _ => {}
     }
 }
+}
 
-/// Apply an already-downloaded blob clip's bytes (decrypt, persist, push to the
-/// clipboard, record history). Runs on the connection loop after the off-loop
-/// `get_blob` completes — the tail of the old `handle_incoming` blob branch.
-#[allow(clippy::too_many_arguments)]
-fn apply_blob(
-    ev: ClipEvent,
-    data: Vec<u8>,
+/// Where a pulled blob's bytes are: in memory, or in a temp file under
+/// `data_dir/inbound/` (large non-image transfers).
+enum InboundSrc {
+    Mem(Vec<u8>),
+    File(PathBuf, u64),
+}
+
+impl InboundSrc {
+    fn len(&self) -> u64 {
+        match self {
+            InboundSrc::Mem(v) => v.len() as u64,
+            InboundSrc::File(_, n) => *n,
+        }
+    }
+}
+
+/// The decrypted body `apply_blob` persists: bytes, or an already-written temp
+/// file (plus its length) that is renamed into Downloads.
+enum Body {
+    Mem(Vec<u8>),
+    File(PathBuf, u64),
+}
+
+/// Decrypt (E2E) and, for images, decode an inbound blob. Runs on a worker.
+/// A file source is decrypted disk-to-disk (chunked AEAD) so the plaintext is
+/// never resident in memory; the single-shot format still needs one pass in RAM.
+fn prepare_inbound(
+    src: InboundSrc,
+    enc: Option<EncMeta>,
     key: &Option<(Vec<u8>, String)>,
-    emit: &dyn Emitter,
-    state: &EngineState,
-    hist: &Arc<Mutex<History>>,
-    downloads: &Path,
-    recent_img: &mut Dedup,
-    recent_files: &mut Dedup,
-) {
-    {
-        let plain = match (&ev.enc, key) {
-            (Some(meta), Some((k, kid))) => {
-                // idx 12 fix: surface a precise "different passphrase" diagnostic
-                // when the sender's key_id is known and doesn't match ours, instead
-                // of the generic GCM-tag-failure "can't decrypt" message (parity
-                // with Android's SyncService).
-                if !meta.key_id.is_empty() && &meta.key_id != kid {
-                    dlog!("recv", "no matching E2E key for blob: sender kid={} local kid={} blob_id={}", meta.key_id, kid, ev.blob_id);
-                    emit.notify("CopySync", &format!("다른 암호로 암호화된 파일을 받았습니다 (keyId={})", meta.key_id));
-                    return;
-                }
-                match e2e::open(k, &data) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        dlog!("recv", "blob decrypt FAILED (wrong passphrase / ciphertext) blob_id={}", ev.blob_id);
-                        emit.notify("CopySync", "받은 파일을 복호화할 수 없습니다 (암호문?)");
-                        return;
+    is_image: bool,
+    blob_id: &str,
+) -> Result<Prepared, (&'static str, String)> {
+    let cleanup = |src: &InboundSrc| {
+        if let InboundSrc::File(p, _) = src {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+    let body = match (&enc, key) {
+        (Some(meta), Some((k, kid))) => {
+            // Surface a precise "different passphrase" diagnostic when the sender's
+            // key_id is known and doesn't match ours (parity with Android).
+            if !meta.key_id.is_empty() && &meta.key_id != kid {
+                dlog!("recv", "no matching E2E key for blob: sender kid={} local kid={} blob_id={blob_id}", meta.key_id, kid);
+                cleanup(&src);
+                return Err(("permanent", format!("다른 암호로 암호화된 파일을 받았습니다 (keyId={})", meta.key_id)));
+            }
+            let opened: anyhow::Result<Body> = match &src {
+                InboundSrc::Mem(data) => e2e::open_any(k, &meta.alg, data).map(Body::Mem),
+                InboundSrc::File(ct_path, _) => {
+                    let mut pt_path = ct_path.as_os_str().to_owned();
+                    pt_path.push(".pt");
+                    let pt_path = PathBuf::from(pt_path);
+                    let r = (|| -> anyhow::Result<u64> {
+                        let out = std::fs::File::create(&pt_path)?;
+                        let mut w = std::io::BufWriter::new(out);
+                        let n = if meta.alg == e2e::ALG_CHUNKED {
+                            let mut input = std::io::BufReader::new(std::fs::File::open(ct_path)?);
+                            e2e::open_stream(k, &mut input, &mut w)?
+                        } else {
+                            let pt = e2e::open(k, &std::fs::read(ct_path)?)?;
+                            std::io::Write::write_all(&mut w, &pt)?;
+                            pt.len() as u64
+                        };
+                        std::io::Write::flush(&mut w)?;
+                        Ok(n)
+                    })();
+                    match r {
+                        Ok(n) => Ok(Body::File(pt_path, n)),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&pt_path);
+                            Err(e)
+                        }
                     }
                 }
+            };
+            cleanup(&src);
+            match opened {
+                Ok(b) => b,
+                Err(e) => {
+                    dlog!("recv", "blob decrypt FAILED (wrong passphrase / ciphertext / alg={}) blob_id={blob_id}: {e}", meta.alg);
+                    return Err(("permanent", "받은 파일을 복호화할 수 없습니다 (암호문?)".to_string()));
+                }
             }
-            (Some(_), None) => {
-                dlog!("recv", "blob is encrypted but no E2E key set — cannot apply");
-                emit.notify("CopySync", "암호화된 파일을 받았지만 암호문이 설정되지 않았습니다");
-                return;
-            }
-            (None, _) => data,
+        }
+        (Some(_), None) => {
+            dlog!("recv", "blob is encrypted but no E2E key set — cannot apply");
+            cleanup(&src);
+            return Err(("permanent", "암호화된 파일을 받았지만 암호문이 설정되지 않았습니다".to_string()));
+        }
+        (None, _) => match src {
+            InboundSrc::Mem(v) => Body::Mem(v),
+            InboundSrc::File(p, n) => Body::File(p, n),
+        },
+    };
+    let image = if is_image {
+        let bytes: std::borrow::Cow<[u8]> = match &body {
+            Body::Mem(v) => std::borrow::Cow::Borrowed(v),
+            Body::File(p, _) => std::borrow::Cow::Owned(std::fs::read(p).unwrap_or_default()),
         };
+        match clipboard::decode_image(&bytes) {
+            Ok(img) => Some(img),
+            Err(e) => {
+                dlog!("recv", "received image decode FAILED: {e}");
+                if let Body::File(p, _) = &body {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(("permanent", format!("받은 이미지 디코딩 실패: {e}")));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Prepared { body, image })
+}
+
+impl Actor {
+/// Apply an already-downloaded, already-decrypted blob clip (persist, push to
+/// the clipboard, record history). Runs on the connection loop after the
+/// off-loop `get_blob` + [`prepare_inbound`] complete.
+fn apply_blob(&mut self, ev: ClipEvent, prep: Prepared) {
+    {
+        let emit: &dyn Emitter = &*self.emit;
+        let state = &self.state;
+        let hist = &self.state.hist;
+        let downloads: &Path = &self.state.downloads;
+        let Prepared { body, image } = prep;
         let _ = std::fs::create_dir_all(downloads);
         // idx 0 (path traversal / arbitrary file write): `ev.name` is an untrusted,
         // peer/server-controlled string. `Path::join` lets an absolute path replace
@@ -2168,22 +2410,30 @@ fn apply_blob(
             .and_then(|s| s.to_str())
             .map(|s| s.to_string())
             .unwrap_or(name);
-        let _ = std::fs::write(&path, &plain);
-        let is_image = ev.mime.first().map(|m| m.starts_with("image/")).unwrap_or(false);
-        if is_image {
-            match clipboard::decode_image(&plain) {
-                Ok(img) => {
-                    remember(recent_img, sha_hex(&img.rgba));
-                    if let Err(e) = clipboard::set_image(&img) {
-                        dlog!("recv", "apply image to clipboard FAILED (RDP contention?): {e}");
-                        emit.error(format!("받은 이미지 클립보드 적용 실패(RDP 경합?): {e}"));
-                    } else {
-                        dlog!("recv", "applied image to clipboard: {name} ({}B)", plain.len());
-                    }
-                }
-                Err(e) => { dlog!("recv", "received image decode FAILED: {e}"); emit.error(format!("받은 이미지 디코딩 실패: {e}")); }
+        let len: usize = match body {
+            Body::Mem(plain) => {
+                let _ = std::fs::write(&path, &plain);
+                plain.len()
             }
-            emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("🖼 {name} · {}", human(plain.len())));
+            Body::File(src, n) => {
+                // Already decrypted on disk: move it into place (copy+remove if the
+                // data dir and Downloads are on different filesystems).
+                if std::fs::rename(&src, &path).is_err() {
+                    let _ = std::fs::copy(&src, &path);
+                    let _ = std::fs::remove_file(&src);
+                }
+                n as usize
+            }
+        };
+        if let Some(img) = image {
+            remember(&mut self.recent_img, sha_hex(&img.rgba));
+            if let Err(e) = clipboard::set_image(&img) {
+                dlog!("recv", "apply image to clipboard FAILED (RDP contention?): {e}");
+                emit.error(format!("받은 이미지 클립보드 적용 실패(RDP 경합?): {e}"));
+            } else {
+                dlog!("recv", "applied image to clipboard: {name} ({len}B)");
+            }
+            emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("🖼 {name} · {}", human(len)));
         } else {
             // Put the received file on the clipboard so Ctrl+V pastes it. This
             // applies to on-demand transfers too: by the time apply_blob runs the
@@ -2192,33 +2442,28 @@ fn apply_blob(
             // (> threshold) file from Android/desktop land silently in the
             // downloads folder with paste doing nothing (user-reported).
             let p = path.to_string_lossy().to_string();
-            remember(recent_files, p.clone());
+            remember(&mut self.recent_files, p.clone());
             if let Err(e) = clipboard::set_files(&[p]) {
                 dlog!("recv", "apply file to clipboard FAILED (RDP contention?): {e}");
                 emit.error(format!("받은 파일 클립보드 적용 실패(RDP 경합?): {e}"));
             } else {
                 dlog!("recv", "applied file to clipboard: {}", path.to_string_lossy());
             }
-            emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("📎 {name} · {}", human(plain.len())));
+            emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("📎 {name} · {}", human(len)));
         }
         add_history(hist, &ev.ts, ev.kind(), &ev.origin_device, "in", &path.to_string_lossy(),
-            ev.mime.first().map(|s| s.as_str()).unwrap_or(""), plain.len() as i64, &ev.blob_id, &name);
-        emit.clip(serde_json::json!({"direction":"in","kind":ev.kind(),"name":name,"size":plain.len(),"path":path.to_string_lossy()}));
+            ev.mime.first().map(|s| s.as_str()).unwrap_or(""), len as i64, &ev.blob_id, &name);
+        emit.clip(serde_json::json!({"direction":"in","kind":ev.kind(),"name":name,"size":len,"path":path.to_string_lossy()}));
     }
 }
 
 /// Apply an inbound text/HTML clip (no network involved) — the tail of the old
 /// `handle_incoming` text branch. Runs inline on the connection loop.
-#[allow(clippy::too_many_arguments)]
-fn handle_incoming_text(
-    ev: ClipEvent,
-    key: &Option<(Vec<u8>, String)>,
-    cfg: &Config,
-    emit: &dyn Emitter,
-    state: &EngineState,
-    hist: &Arc<Mutex<History>>,
-    recent_text: &mut Dedup,
-) {
+fn handle_incoming_text(&mut self, ev: ClipEvent) {
+    let emit: &dyn Emitter = &*self.emit;
+    let state = &self.state;
+    let hist = &self.state.hist;
+    let key = &self.key;
     let text = match (&ev.enc, key) {
         (Some(meta), Some((k, kid))) => {
             // idx 12 fix: if the sender's key_id is known and differs from ours,
@@ -2269,7 +2514,7 @@ fn handle_incoming_text(
             (None, _) => Some(ev.html.clone()),
         }
     };
-    remember(recent_text, sha_hex(text.as_bytes()));
+    remember(&mut self.recent_text, sha_hex(text.as_bytes()));
     let mark = state.mark_sensitive.load(Ordering::Relaxed);
     let auto_clear = state.auto_clear_secs.load(Ordering::Relaxed);
     let applied = match &html {
@@ -2289,10 +2534,11 @@ fn handle_incoming_text(
     let row = add_history(hist, &ev.ts, "text", &ev.origin_device, "in", &text, "text/plain", text.len() as i64, "", "");
     if privacy::classify(&text, &[]).is_some() {
         // Received password-like clip: purge from local history after the TTL.
-        schedule_purge(hist.clone(), row, cfg.sensitive_ttl_secs);
+        schedule_purge(hist.clone(), row, self.cfg.sensitive_ttl_secs);
     }
     emit.notify(&clip_origin_name(state, &ev.origin_device), &preview(&text));
     emit.clip(serde_json::json!({"direction":"in","kind":"text","text":text,"origin":ev.origin_device}));
+}
 }
 
 /// Resolve a sender device-id to its friendly roster name for toast titles

@@ -152,7 +152,7 @@ func (c *Client) decryptBytes(ev model.ClipEvent, data []byte) ([]byte, bool) {
 	if c.key == nil || (ev.Enc.KeyID != "" && ev.Enc.KeyID != c.kid) {
 		return nil, false
 	}
-	pt, err := open(c.key, data)
+	pt, err := openAny(c.key, ev.Enc.Alg, data)
 	return pt, err == nil
 }
 
@@ -254,12 +254,22 @@ func (c *Client) uploadBlob(content []byte) (uploadedBlob, error) {
 	payload := content
 	var enc *model.EncMeta
 	if c.key != nil {
-		raw, err := seal(c.key, content)
-		if err != nil {
-			return uploadedBlob{}, err
+		alg := algFor(int64(len(content)))
+		var raw []byte
+		if alg == e2eAlgChunked {
+			var buf bytes.Buffer
+			if err := sealStream(c.key, bytes.NewReader(content), &buf); err != nil {
+				return uploadedBlob{}, err
+			}
+			raw = buf.Bytes()
+		} else {
+			var err error
+			if raw, err = seal(c.key, content); err != nil {
+				return uploadedBlob{}, err
+			}
 		}
 		payload = raw
-		enc = &model.EncMeta{Alg: e2eAlg, KeyID: c.kid}
+		enc = &model.EncMeta{Alg: alg, KeyID: c.kid}
 	}
 	bid, err := c.putBlob(payload)
 	if err != nil {
@@ -305,6 +315,34 @@ func (c *Client) putBlob(content []byte) (model.BlobID, error) {
 		return "", fmt.Errorf("blob PUT %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	return model.BlobID(id), nil
+}
+
+// putBlobFile streams a file whose content address is already known (the
+// sha256 of exactly its bytes) — on-demand serving and large E2E uploads no
+// longer read the whole file into memory first.
+func (c *Client) putBlobFile(path string, id model.BlobID) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	req, _ := http.NewRequest(http.MethodPut, strings.TrimRight(c.cfg.ServerURL, "/")+"/blob/"+string(id), f)
+	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	req.ContentLength = st.Size()
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("blob PUT %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
 }
 
 func (c *Client) getBlob(id model.BlobID) ([]byte, error) {
@@ -448,26 +486,20 @@ type lazyClip struct {
 
 func (c *Client) sendLazyClip(ctx context.Context, conn *websocket.Conn, path string, size int64, targets model.Targets) (lazyClip, error) {
 	if c.key != nil {
-		data, err := os.ReadFile(path)
+		// Seal to a temp file, hashing as we go: the ciphertext (not the
+		// plaintext) is what the server will pull, and a large file never has to
+		// be resident in memory (chunked format above chunkedMin).
+		alg := algFor(size)
+		hexsum, ctPath, err := c.sealToTemp(path, alg)
 		if err != nil {
 			return lazyClip{}, err
 		}
-		raw, err := seal(c.key, data)
-		if err != nil {
-			return lazyClip{}, err
-		}
-		sum := sha256.Sum256(raw)
-		hexsum := hex.EncodeToString(sum[:])
 		bid := model.BlobID("sha256:" + hexsum)
-		ctPath := filepath.Join(os.TempDir(), "copyctl-e2e-"+hexsum)
-		if err := os.WriteFile(ctPath, raw, 0o600); err != nil {
-			return lazyClip{}, err
-		}
 		c.holdFile(bid, ctPath)
 		ev := model.ClipEvent{
 			ID: newID(), Seq: c.nextSeq(), TS: time.Now().Format(time.RFC3339),
 			Mime: []string{mimeOf(path)}, Name: filepath.Base(path), BlobID: bid,
-			Size: size, Sha256: hexsum, OnDemand: true, Enc: &model.EncMeta{Alg: e2eAlg, KeyID: c.kid}, Targets: targets,
+			Size: size, Sha256: hexsum, OnDemand: true, Enc: &model.EncMeta{Alg: alg, KeyID: c.kid}, Targets: targets,
 		}
 		return lazyClip{id: bid, clipID: ev.ID}, writeMsg(ctx, conn, protocol.TypeClip, ev)
 	}
@@ -483,6 +515,42 @@ func (c *Client) sendLazyClip(ctx context.Context, conn *websocket.Conn, path st
 		Size: size, Sha256: sum, OnDemand: true, Targets: targets,
 	}
 	return lazyClip{id: bid, clipID: ev.ID}, writeMsg(ctx, conn, protocol.TypeClip, ev)
+}
+
+// sealToTemp encrypts the file at path into a 0600 temp file using alg and
+// returns the ciphertext's sha256 hex plus the temp path. Streams in both
+// formats; the single-shot one still needs the plaintext in memory once.
+func (c *Client) sealToTemp(path, alg string) (string, string, error) {
+	in, err := os.Open(path)
+	if err != nil {
+		return "", "", err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp("", "copyctl-e2e-*")
+	if err != nil {
+		return "", "", err
+	}
+	_ = tmp.Chmod(0o600)
+	h := sha256.New()
+	w := io.MultiWriter(tmp, h)
+	if alg == e2eAlgChunked {
+		err = sealStream(c.key, in, w)
+	} else {
+		var data, raw []byte
+		if data, err = io.ReadAll(in); err == nil {
+			if raw, err = seal(c.key, data); err == nil {
+				_, err = w.Write(raw)
+			}
+		}
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), tmp.Name(), nil
 }
 
 // serveLoop reads frames and answers blob_request by uploading the held file.
@@ -503,16 +571,18 @@ func (c *Client) serveLoop(ctx context.Context, conn *websocket.Conn) error {
 		if !ok {
 			continue
 		}
-		data, err := os.ReadFile(path)
+		// Stream the held file (the id IS its content address); a multi-GB
+		// on-demand file used to be read into memory here.
+		st, err := os.Stat(path)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "serve: read failed:", err)
+			fmt.Fprintln(os.Stderr, "serve: stat failed:", err)
 			continue
 		}
-		if _, err := c.putBlob(data); err != nil {
+		if err := c.putBlobFile(path, model.BlobID(br.ID)); err != nil {
 			fmt.Fprintln(os.Stderr, "serve: upload failed:", err)
 			continue
 		}
-		fmt.Printf("served on demand: %s (%d bytes)\n", br.ID, len(data))
+		fmt.Printf("served on demand: %s (%d bytes)\n", br.ID, st.Size())
 	}
 }
 

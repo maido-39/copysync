@@ -71,6 +71,42 @@ fn decrypt_field(key: Option<[u8; 32]>, s: String) -> String {
     s
 }
 
+/// The at-rest key for the local history database: kept in the OS keyring on
+/// macOS/Windows, in a 0600 file under `data_dir` elsewhere (or when the keyring
+/// is unavailable). Generated on first use. Shared by every desktop host — the
+/// agent and the Tauri app used to carry byte-identical copies of this.
+pub fn at_rest_key(data_dir: &std::path::Path) -> [u8; 32] {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if let Ok(entry) = keyring::Entry::new("copysync", "history-key") {
+            if let Ok(b64) = entry.get_password() {
+                if let Ok(raw) = STANDARD.decode(&b64) {
+                    if let Ok(k) = <[u8; 32]>::try_from(raw.as_slice()) {
+                        return k;
+                    }
+                }
+            }
+            let k = e2e::random_key();
+            let _ = entry.set_password(&STANDARD.encode(k));
+            return k;
+        }
+    }
+    let kf = data_dir.join("history.key");
+    if let Ok(b) = std::fs::read(&kf) {
+        if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
+            return k;
+        }
+    }
+    let k = e2e::random_key();
+    let _ = std::fs::write(&kf, k);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&kf, std::fs::Permissions::from_mode(0o600));
+    }
+    k
+}
+
 impl History {
     /// Open (creating if needed). Pass `Some(key)` to encrypt content at rest.
     pub fn open(path: impl AsRef<std::path::Path>, key: Option<[u8; 32]>) -> anyhow::Result<History> {

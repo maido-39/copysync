@@ -9,6 +9,8 @@ data class DownloadReq(
     val mime: String,
     val rowid: Long = -1,
     val encrypted: Boolean = false,
+    /** AEAD format when [encrypted] (see ClipEntity.encAlg); "" = single-shot. */
+    val encAlg: String = "",
 )
 
 /** Bridges a notification tap / history button to the in-app save-location picker. */

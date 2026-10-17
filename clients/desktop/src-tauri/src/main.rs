@@ -25,36 +25,7 @@ use copysync_core::{pairing, Config};
 /// macOS/Windows; elsewhere (e.g. Linux without a Secret Service) a 0600 key file
 /// in the app data dir. Generated once, then reused.
 fn history_key(data_dir: &std::path::Path) -> [u8; 32] {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        if let Ok(entry) = keyring::Entry::new("copysync", "history-key") {
-            if let Ok(b64) = entry.get_password() {
-                if let Ok(raw) = STANDARD.decode(&b64) {
-                    if let Ok(k) = <[u8; 32]>::try_from(raw.as_slice()) {
-                        return k;
-                    }
-                }
-            }
-            let k = copysync_core::e2e::random_key();
-            let _ = entry.set_password(&STANDARD.encode(k));
-            return k;
-        }
-    }
-    let kf = data_dir.join("history.key");
-    if let Ok(b) = std::fs::read(&kf) {
-        if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
-            return k;
-        }
-    }
-    let k = copysync_core::e2e::random_key();
-    let _ = std::fs::write(&kf, k);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&kf, std::fs::Permissions::from_mode(0o600));
-    }
-    k
+    copysync_core::history::at_rest_key(data_dir)
 }
 
 /// Quick Panel: copy a history item's text back to the OS clipboard, then hide
@@ -441,8 +412,9 @@ async fn pair(
     name: String,
     pin: String,
     e2e_pass: String,
+    trust_first_use: Option<bool>,
 ) -> Result<Status, String> {
-    let cfg = pairing::claim(&server, &pin, &otp, &name, &e2e_pass)
+    let cfg = pairing::claim(&server, &pin, &otp, &name, &e2e_pass, trust_first_use.unwrap_or(false))
         .await
         .map_err(|e| e.to_string())?;
     let path = app.state::<AppState>().cfg_path.clone();
@@ -457,12 +429,7 @@ async fn pair(
 /// seconds plus up to ~700ms jitter, so a crash-looping build doesn't hammer and
 /// many devices don't relaunch in lockstep.
 fn supervisor_backoff(attempt: u32) -> std::time::Duration {
-    let secs = (1u64 << attempt.min(5)).min(30);
-    let jitter = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.subsec_millis() as u64) % 700)
-        .unwrap_or(0);
-    std::time::Duration::from_millis(secs * 1000 + jitter)
+    copysync_core::engine::backoff_delay(attempt)
 }
 
 /// Aborts the wrapped task when this guard is dropped, so aborting the SUPERVISOR

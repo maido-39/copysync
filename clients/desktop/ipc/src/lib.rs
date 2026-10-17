@@ -195,6 +195,10 @@ pub enum Request {
         name: String,
         pin: String,
         e2e_pass: String,
+        /// Allow discovering the pin from the server itself when `pin` is empty
+        /// (trust-on-first-use). Off by default: the pin must come out-of-band.
+        #[serde(default)]
+        trust_first_use: bool,
     },
     Reconnect,
     /// Ask the agent to push [`Event`]s on this connection from now on.
