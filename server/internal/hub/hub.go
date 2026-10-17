@@ -235,11 +235,21 @@ func (h *Hub) flushWrites() {
 	case <-h.writesDone:
 		return
 	}
+	// Bounded: under a storage fsync stall the worker's backlog can take tens
+	// of seconds, and Register runs BEFORE the connection's read pump starts —
+	// an unbounded wait here let the idle watchdog reap a healthy client whose
+	// pongs nobody was consuming. Past the bound we proceed with the peek; a
+	// still-pending Enqueue is picked up by feedQueue's later flush+peek.
 	select {
 	case <-done:
 	case <-h.writesDone:
+	case <-time.After(flushWritesMax):
+		h.log.Warn("store write worker backlog exceeded flush bound; proceeding without full flush", "bound", flushWritesMax)
 	}
 }
+
+// flushWritesMax bounds how long a queue reader waits for the write worker.
+const flushWritesMax = 5 * time.Second
 
 // writeLoop is the write worker. On shutdown it drains what is buffered (a
 // queued offline clip must survive a restart), then closes writesDone so late
