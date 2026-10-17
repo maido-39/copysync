@@ -99,6 +99,40 @@ class ProtocolVectorsTest {
     }
 
     @Test
+    fun spake2MatchesVectors() {
+        val sp = vectors["spake2"]!!.jsonObject
+        fun g(k: String) = sp[k]!!.jsonPrimitive.content
+        val w = com.copysync.android.net.Spake2.w(g("code"), g("serverId"), g("nameplate"))
+        assertEquals("W() derivation drifted", g("wHex"), String.format("%064x", w))
+        val x = java.math.BigInteger(1, unhex(g("xHex")))
+        val y = java.math.BigInteger(1, unhex(g("yHex")))
+        val a = com.copysync.android.net.Spake2.startScalar(com.copysync.android.net.Spake2.Role.A, g("idA").toByteArray(), g("idB").toByteArray(), w, x)
+        val b = com.copysync.android.net.Spake2.startScalar(com.copysync.android.net.Spake2.Role.B, g("idA").toByteArray(), g("idB").toByteArray(), w, y)
+        assertEquals(g("pAHex"), hex(a.msg))
+        assertEquals(g("pBHex"), hex(b.msg))
+        val ka = a.finish(b.msg)
+        val kb = b.finish(a.msg)
+        assertEquals(g("keHex"), hex(ka.ke))
+        assertEquals(g("confAHex"), hex(ka.confA))
+        assertEquals(g("confBHex"), hex(kb.confB))
+        assertTrue(ka.verify(com.copysync.android.net.Spake2.Role.A, kb.confB))
+        assertTrue(kb.verify(com.copysync.android.net.Spake2.Role.B, ka.confA))
+        // RFC 9382 vector (A="server", B="client"): the group math is right, not just self-consistent.
+        val rw = java.math.BigInteger(1, unhex("2ee57912099d31560b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f"))
+        val rx = java.math.BigInteger(1, unhex("43dd0fd7215bdcb482879fca3220c6a968e66d70b1356cac18bb26c84a78d729"))
+        val ry = java.math.BigInteger(1, unhex("dcb60106f276b02606d8ef0a328c02e4b629f84f89786af5befb0bc75b6e66be"))
+        val ra = com.copysync.android.net.Spake2.startScalar(com.copysync.android.net.Spake2.Role.A, "server".toByteArray(), "client".toByteArray(), rw, rx)
+        val rb = com.copysync.android.net.Spake2.startScalar(com.copysync.android.net.Spake2.Role.B, "server".toByteArray(), "client".toByteArray(), rw, ry)
+        val rk = ra.finish(rb.msg)
+        assertEquals("0e0672dc86f8e45565d338b0540abe69", hex(rk.ke))
+        assertEquals("58ad4aa88e0b60d5061eb6b5dd93e80d9c4f00d127c65b3b35b1b5281fee38f0", hex(rk.confA))
+        assertEquals("d3e2e547f1ae04f2dbdbf0fc4b79f8ecff2dff314b5d32fe9fcef2fb26dc459b", hex(rk.confB))
+        // wrong password ⇒ confirmation fails
+        val bad = com.copysync.android.net.Spake2.start(com.copysync.android.net.Spake2.Role.A, g("idA").toByteArray(), g("idB").toByteArray(), com.copysync.android.net.Spake2.w("00000000", g("serverId"), g("nameplate")))
+        assertTrue(!bad.finish(b.msg).verify(com.copysync.android.net.Spake2.Role.A, b.finish(bad.msg).confB))
+    }
+
+    @Test
     fun privacyClassifierParity() {
         val p = vectors["privacy"]!!.jsonObject
         val custom = p["customPatterns"]!!.jsonArray.map { Regex(it.jsonPrimitive.content) }

@@ -16,6 +16,38 @@ type blobACL struct {
 	allowed map[model.DeviceID]bool
 }
 
+type blobSuppliedMsg struct {
+	id  model.BlobID
+	dev model.DeviceID
+}
+
+// NoteBlobSupplied records that dev has PUT the full, hash-verified bytes of
+// id (called by the HTTP blob handler after a successful store.Put). Blocks
+// only for the Run goroutine's turn.
+func (h *Hub) NoteBlobSupplied(id model.BlobID, dev model.DeviceID) {
+	h.supplied <- blobSuppliedMsg{id: id, dev: dev}
+}
+
+// maxSuppliers bounds the per-blob possession set (a device cannot inflate it
+// beyond the devices that really uploaded the bytes, but keep it finite).
+const maxSuppliers = 64
+
+func (h *Hub) noteSupplied(id model.BlobID, dev model.DeviceID) {
+	set := h.blobSupplied[id]
+	if set == nil {
+		set = make(map[model.DeviceID]bool, 2)
+		h.blobSupplied[id] = set
+	}
+	if len(set) < maxSuppliers {
+		set[dev] = true
+	}
+}
+
+// hasSupplied reports whether dev proved possession of id by uploading it.
+func (h *Hub) hasSupplied(id model.BlobID, dev model.DeviceID) bool {
+	return h.blobSupplied[id][dev]
+}
+
 // BlobAuthMode selects which authorization a blob-channel request needs.
 type BlobAuthMode int
 
@@ -99,6 +131,14 @@ func (h *Hub) pruneOnDemand(id model.DeviceID) int {
 	for blobID, acl := range h.blobACL {
 		if acl.origin == id {
 			delete(h.blobACL, blobID)
+			delete(h.blobSupplied, blobID)
+		}
+	}
+	// And this device's possession records (it re-proves by re-uploading).
+	for blobID, set := range h.blobSupplied {
+		delete(set, id)
+		if len(set) == 0 {
+			delete(h.blobSupplied, blobID)
 		}
 	}
 	return pruned

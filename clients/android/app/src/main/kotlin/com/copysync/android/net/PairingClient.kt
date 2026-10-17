@@ -86,37 +86,76 @@ object PairingClient {
     }
 }
 
+@Serializable
+private data class SpakeStartResp(val sid: String = "", val serverId: String = "", val pB: String = "", val confB: String = "")
+
+@Serializable
+private data class SpakeFinishResp(val sealed: String = "")
+
+@Serializable
+private data class SpakeResult(
+    val deviceId: String = "", val token: String = "", val serverId: String = "", val serverName: String = "",
+    val spkiPin: String = "", val e2e: Boolean = false,
+)
+
 /**
- * Pairs and persists credentials in one step: resolves the SPKI pin (trust on
- * first use when [pinOpt] is blank), redeems the OTP over the pinned connection,
- * and stores the server config + token. Blocking; call off the main thread.
+ * Pin-less pairing via SPAKE2 (RFC 9382): the code "<nameplate>-<secret>" is
+ * the password. The server must prove it knows the code before we accept the
+ * SPKI pin it sends; the result comes back sealed under the shared key. Runs
+ * over an unauthenticated connection on purpose — the PAKE authenticates.
+ * Returns the claim plus the authenticated pin.
+ */
+private fun spakeClaim(serverUrl: String, code: String, deviceName: String): Pair<ClaimResult, String> {
+    val dash = code.indexOf('-')
+    require(dash > 0 && dash < code.length - 1) { "페어링 코드 형식이 아닙니다 (예: 042-12345678). QR로 페어링하거나 서버 핀을 직접 입력하세요." }
+    val nameplate = code.substring(0, dash)
+    val secret = code.substring(dash + 1)
+    val base = serverUrl.trimEnd('/')
+    val client = insecureClient()
+    val info = PairingClient.fetchServerInfo(serverUrl) // public: the server id for the transcript
+    val st = Spake2.start(Spake2.Role.A, deviceName.toByteArray(), info.serverId.toByteArray(), Spake2.w(secret, info.serverId, nameplate))
+    val b64 = android.util.Base64.NO_WRAP
+    val startBody = json.encodeToString(mapOf("nameplate" to nameplate, "deviceName" to deviceName, "pA" to android.util.Base64.encodeToString(st.msg, b64)))
+    val start: SpakeStartResp = client.newCall(
+        Request.Builder().url("$base/pair/spake2/start").post(startBody.toRequestBody("application/json".toMediaType())).build(),
+    ).execute().use { resp ->
+        val body = resp.body?.string().orEmpty()
+        require(resp.isSuccessful) { "pair failed (HTTP ${resp.code}): $body" }
+        json.decodeFromString(body)
+    }
+    require(start.serverId == info.serverId) { "pair failed: server id changed mid-pairing" }
+    val keys = st.finish(android.util.Base64.decode(start.pB, b64))
+    require(keys.verify(Spake2.Role.A, android.util.Base64.decode(start.confB, b64))) {
+        "서버가 이 페어링 코드를 알고 있음을 증명하지 못했습니다 (코드 오류 또는 중간자)"
+    }
+    val finBody = json.encodeToString(mapOf("sid" to start.sid, "confA" to android.util.Base64.encodeToString(keys.confA, b64), "platform" to "android"))
+    val fin: SpakeFinishResp = client.newCall(
+        Request.Builder().url("$base/pair/spake2/finish").post(finBody.toRequestBody("application/json".toMediaType())).build(),
+    ).execute().use { resp ->
+        val body = resp.body?.string().orEmpty()
+        require(resp.isSuccessful) { "pair failed (HTTP ${resp.code}): $body" }
+        json.decodeFromString(body)
+    }
+    val plain = Spake2.openResult(keys.ke, start.sid.toByteArray(), android.util.Base64.decode(fin.sealed, b64))
+    val r: SpakeResult = json.decodeFromString(String(plain, Charsets.UTF_8))
+    require(r.spkiPin.isNotBlank()) { "pair failed: server returned no pin" }
+    com.copysync.android.sync.DebugLog.i("pairing: SPAKE2 OK — pin learnt authenticated (serverId=${r.serverId})")
+    return ClaimResult(deviceId = r.deviceId, token = r.token, serverId = r.serverId, serverName = r.serverName, e2e = r.e2e) to r.spkiPin
+}
+
+/**
+ * Pairs and persists credentials in one step. With an out-of-band pin (QR or
+ * manual entry) the claim runs over a connection pinned to it; without one,
+ * SPAKE2 pairing authenticates the server with the code itself and returns
+ * the pin — there is no trust-on-first-use path any more. Blocking; call off
+ * the main thread.
  */
 fun claimAndStore(ctx: Context, serverUrl: String, otp: String, deviceName: String, pinOpt: String): ClaimResult {
-    val pin: String
-    if (pinOpt.isNotBlank()) {
-        // Out-of-band pin (QR or manual entry): the trusted path.
-        pin = pinOpt
+    val (result, pin) = if (pinOpt.isNotBlank()) {
+        PairingClient.claim(pinnedClient(pinOpt), serverUrl, otp, deviceName) to pinOpt
     } else {
-        // No out-of-band pin: discover it (trust-on-first-use), then BIND the
-        // discovered pin to the cert the server actually presents by re-fetching
-        // /pair/serverinfo over a connection SPKI-pinned to that pin. This rejects
-        // a host that advertises a pin it cannot prove ownership of, and makes the
-        // discovered pin consistent with the data-plane (WsClient) pinning that all
-        // subsequent traffic relies on. (A fully active on-path MITM can still be
-        // self-consistent here — that residual risk is the documented TOFU tradeoff;
-        // prefer the QR path to eliminate it.)
-        val discovered = PairingClient.fetchServerInfo(serverUrl).spkiPin
-        require(discovered.isNotBlank()) { "server did not provide a pin" }
-        val verified = runCatching { PairingClient.fetchServerInfo(serverUrl, discovered) }
-            .getOrElse { throw IllegalStateException("핀 검증 실패: 서버가 광고한 SPKI 핀과 인증서가 일치하지 않습니다 (MITM 의심)", it) }
-        require(verified.spkiPin == discovered) { "서버 핀 불일치 (MITM 의심)" }
-        com.copysync.android.sync.DebugLog.w(
-            "pairing: trust-on-first-use pin discovered + cert-bound (serverId=${verified.serverId}, pin=${discovered.take(16)}…) — QR 페어링이 더 안전합니다",
-        )
-        pin = discovered
+        spakeClaim(serverUrl, otp.trim(), deviceName)
     }
-    require(pin.isNotBlank()) { "server did not provide a pin" }
-    val result = PairingClient.claim(pinnedClient(pin), serverUrl, otp, deviceName)
     Settings(ctx).apply {
         this.serverUrl = serverUrl
         serverName = result.serverName.ifBlank { serverUrl }

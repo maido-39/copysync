@@ -90,35 +90,35 @@ func cmdPair(args []string) error {
 	server := fs.String("server", "", "server base URL, e.g. https://192.168.1.10:8443")
 	otp := fs.String("otp", "", "one-time pairing code")
 	name := fs.String("name", "", "this device's unique name")
-	pin := fs.String("pin", "", "server SPKI pin (base64) from the admin UI / pairing QR")
-	tofu := fs.Bool("trust-first-use", false, "allow learning the pin from the server itself when --pin is omitted (MITM-able on the first connection)")
+	pin := fs.String("pin", "", "server SPKI pin (base64) from the admin UI / pairing QR; omit to pair with SPAKE2 (the code itself authenticates the server)")
 	e2ePass := fs.String("e2e-pass", "", "optional E2E passphrase; enables client-side encryption")
 	cfgPath := fs.String("config", defaultConfigPath(), "config file path")
 	_ = fs.Parse(args)
 	if *server == "" || *otp == "" || *name == "" {
 		return fmt.Errorf("--server, --otp and --name are required")
 	}
-	usedPin := *pin
-	if usedPin == "" {
-		if !*tofu {
-			return fmt.Errorf("--pin is required (the server's SPKI pin is shown in the admin UI and the pairing QR); to learn it from the server itself on first use — MITM-able — pass --trust-first-use explicitly")
-		}
-		si, err := fetchServerInfoInsecure(*server)
+	var cfg Config
+	if *pin == "" {
+		// No out-of-band pin: SPAKE2 (RFC 9382) with the pairing code as the
+		// password — no trust-on-first-use, the pin arrives authenticated.
+		c, err := spakePairing(*server, *otp, *name)
 		if err != nil {
-			return fmt.Errorf("could not fetch server info: %w", err)
+			return err
 		}
-		usedPin = si.SPKIPin
-		fmt.Printf("warning: trusting server pin on first use: %s\n", usedPin)
+		cfg = c
+		fmt.Printf("SPAKE2 pairing OK — server pin learnt authenticated: %s\n", cfg.Pin)
+	} else {
+		hc, err := pinnedHTTPClient(*pin)
+		if err != nil {
+			return err
+		}
+		c, err := claimPairing(hc, *server, *otp, *name)
+		if err != nil {
+			return err
+		}
+		cfg = c
+		cfg.Pin = *pin
 	}
-	hc, err := pinnedHTTPClient(usedPin)
-	if err != nil {
-		return err
-	}
-	cfg, err := claimPairing(hc, *server, *otp, *name)
-	if err != nil {
-		return err
-	}
-	cfg.Pin = usedPin
 	cfg.E2EPass = *e2ePass
 	if err := saveConfig(*cfgPath, cfg); err != nil {
 		return err

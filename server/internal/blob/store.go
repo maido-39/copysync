@@ -99,7 +99,21 @@ func (s *FsBlobStore) Put(id string, r io.Reader, maxBytes int64) (int64, error)
 		return 0, ErrHashMismatch
 	}
 	if sz, ok := s.Has(id); ok {
-		_, _ = io.Copy(io.Discard, io.LimitReader(r, maxBytes+1))
+		// Already stored: still hash what the caller sends. A PUT of an existing id
+		// is the sender's proof that it POSSESSES the bytes (the hub widens the
+		// blob's ACL on that proof — a forged clip alone cannot), so a body that
+		// does not hash to the id is rejected rather than silently discarded.
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(r, maxBytes+1))
+		if err != nil {
+			return 0, err
+		}
+		if n > maxBytes {
+			return 0, ErrTooLarge
+		}
+		if hex.EncodeToString(h.Sum(nil)) != hexOf(id) {
+			return 0, ErrHashMismatch
+		}
 		return sz, nil
 	}
 	tmp, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "blob-*")

@@ -571,6 +571,10 @@ struct ClipState {
     /// Why reads are currently being skipped (disconnected RDP session, hung
     /// clipboard owner) — kept so the transition is logged once, not per poll.
     blocked_reason: Option<String>,
+    /// L2: the first successful read only establishes the baseline. Whatever
+    /// was on the clipboard before the engine started (possibly a password
+    /// copied minutes ago) is NOT broadcast — only changes made from now on.
+    primed: bool,
 }
 
 impl ClipState {
@@ -582,6 +586,7 @@ impl ClipState {
             last_files: String::new(),
             had_rich_last: false,
             blocked_reason: None,
+            primed: false
         }
     }
 }
@@ -835,6 +840,7 @@ fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipSt
     let last_img = &mut st.last_img;
     let last_files = &mut st.last_files;
     let had_rich_last = &mut st.had_rich_last;
+    let primed = &mut st.primed;
     {
         // On Windows, only touch the clipboard when its sequence number changes —
         // re-opening it every tick contends with RDP's redirector and drops copies.
@@ -894,6 +900,16 @@ fn poll_once(tx: &UnboundedSender<Cmd>, emit: &Arc<dyn Emitter>, st: &mut ClipSt
                 Err(e) => { dlog!("clipboard", "gen: text read failed: {e}"); false }
             };
 
+            if !*primed && read_ok {
+                // Baseline: remember what is there without sending it.
+                *primed = true;
+                *last_seq = seq;
+                *last_img = img_res.as_ref().ok().map(|img| sha_hex(&img.rgba)).unwrap_or_default();
+                *last_files = files_opt.as_ref().map(|f| f.join("\u{1}")).unwrap_or_default();
+                *last_text = text_res.as_ref().ok().filter(|t| !t.is_empty()).cloned().unwrap_or_default();
+                dlog!("clipboard", "gen: BASELINE — pre-existing clipboard content recorded, not synced (img={had_image}, files={had_files}, text={})", !last_text.is_empty());
+                return true;
+            }
             if img_changed {
                 let img = img_res.expect("img_changed implies Ok");
                 *last_img = sha_hex(&img.rgba);

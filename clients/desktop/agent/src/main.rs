@@ -718,10 +718,9 @@ async fn handle_request(engine: &Arc<Engine>, req: Request) -> Outbound {
             name,
             pin,
             e2e_pass,
-            trust_first_use,
         } => {
-            dlog(&format!("Pair attempt: server={server:?} name={name:?} tofu={trust_first_use}"));
-            match pairing::claim(&server, &pin, &otp, &name, &e2e_pass, trust_first_use).await {
+            dlog(&format!("Pair attempt: server={server:?} name={name:?} spake2={}", pin.trim().is_empty()));
+            match pairing::claim(&server, &pin, &otp, &name, &e2e_pass).await {
                 Ok(cfg) => {
                     if let Err(e) = cfg.save(&engine.state.cfg_path) {
                         dlog(&format!("Pair config save failed: {e:#}"));
@@ -1147,11 +1146,10 @@ fn main() -> Result<()> {
                 name: flag(r, "--name").unwrap_or_else(|| "desktop".into()),
                 pin: flag(r, "--pin").unwrap_or_default(),
                 e2e_pass: flag(r, "--e2e").unwrap_or_default(),
-                trust_first_use: r.iter().any(|a| a == "--trust-first-use"),
             })
         }
         Some(other) => {
-            eprintln!("usage: copysync-agent [serve|status|pair --server URL --otp CODE [--name N] [--pin B64 | --trust-first-use] [--e2e PASS]|send <text>|send-file <path>|history|watch|discover|reconnect] (got {other:?})");
+            eprintln!("usage: copysync-agent [serve|status|pair --server URL --otp CODE [--name N] [--pin B64] [--e2e PASS]|send <text>|send-file <path>|history|watch|discover|reconnect] (got {other:?})");
             std::process::exit(2);
         }
     }

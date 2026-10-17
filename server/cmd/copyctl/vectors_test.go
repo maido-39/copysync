@@ -15,7 +15,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,6 +25,7 @@ import (
 	"github.com/syaro/copysync/internal/model"
 	"github.com/syaro/copysync/internal/privacy"
 	"github.com/syaro/copysync/internal/protocol"
+	"github.com/syaro/copysync/internal/spake2"
 )
 
 const vectorsPath = "../../../testdata/protocol-vectors.json"
@@ -43,6 +46,24 @@ type vectors struct {
 		// plaintext. Same key as above.
 		Chunked []chunkedVec `json:"chunked"`
 	} `json:"e2e"`
+	// SPAKE2 pairing (RFC 9382, P-256): the password scalar derivation W() and
+	// one full exchange with fixed ephemeral scalars, so the Rust and Kotlin
+	// ports produce the same pA/pB/Ke/confirmations byte for byte.
+	Spake2 struct {
+		Code      string `json:"code"`
+		ServerID  string `json:"serverId"`
+		Nameplate string `json:"nameplate"`
+		WHex      string `json:"wHex"`
+		IdA       string `json:"idA"`
+		IdB       string `json:"idB"`
+		XHex      string `json:"xHex"`
+		YHex      string `json:"yHex"`
+		PAHex     string `json:"pAHex"`
+		PBHex     string `json:"pBHex"`
+		KeHex     string `json:"keHex"`
+		ConfAHex  string `json:"confAHex"`
+		ConfBHex  string `json:"confBHex"`
+	} `json:"spake2"`
 	Privacy struct {
 		CustomPatterns []string `json:"customPatterns"`
 		Cases          []struct {
@@ -85,6 +106,10 @@ func seed() vectors {
 		{Name: "empty-c32", PrefixHex: "ffffffffffffffff", ChunkSize: 32, PlaintextHex: ""},
 		{Name: "small-default-chunk", PrefixHex: "1122334455667788", ChunkSize: chunkSize, PlaintextHex: hex.EncodeToString([]byte("hello"))},
 	}
+	v.Spake2.Code, v.Spake2.ServerID, v.Spake2.Nameplate = "12345678", "srv_vec_0001", "042"
+	v.Spake2.IdA, v.Spake2.IdB = "vec-device", "srv_vec_0001"
+	v.Spake2.XHex = "1111111111111111111111111111111111111111111111111111111111111111"
+	v.Spake2.YHex = "2222222222222222222222222222222222222222222222222222222222222222"
 	v.Privacy.CustomPatterns = []string{`^sk-[A-Za-z0-9]{20,}$`}
 	for _, c := range []struct {
 		t string
@@ -141,6 +166,19 @@ func TestProtocolVectors(t *testing.T) {
 			}
 			v.E2E.Samples[i].RawB64 = base64.StdEncoding.EncodeToString(raw)
 		}
+		{
+			sp := &v.Spake2
+			w := spake2.W(sp.Code, sp.ServerID, sp.Nameplate)
+			sp.WHex = fmt.Sprintf("%064x", w)
+			a := spake2.StartScalar(spake2.RoleA, []byte(sp.IdA), []byte(sp.IdB), w, new(big.Int).SetBytes(mustHex(t, sp.XHex)))
+			b := spake2.StartScalar(spake2.RoleB, []byte(sp.IdA), []byte(sp.IdB), w, new(big.Int).SetBytes(mustHex(t, sp.YHex)))
+			ka, err := a.Finish(b.Msg())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sp.PAHex, sp.PBHex = hex.EncodeToString(a.Msg()), hex.EncodeToString(b.Msg())
+			sp.KeHex, sp.ConfAHex, sp.ConfBHex = hex.EncodeToString(ka.Ke), hex.EncodeToString(ka.ConfA), hex.EncodeToString(ka.ConfB)
+		}
 		for i := range v.E2E.Chunked {
 			cv := &v.E2E.Chunked[i]
 			var prefix [8]byte
@@ -189,6 +227,25 @@ func TestProtocolVectors(t *testing.T) {
 		raw2, _ := seal(key, []byte(s.Plaintext))
 		if pt2, err := open(key, raw2); err != nil || string(pt2) != s.Plaintext {
 			t.Fatalf("seal/open round trip failed: %v", err)
+		}
+	}
+
+	// SPAKE2: W derivation + a fixed-scalar exchange must match byte for byte.
+	{
+		sp := v.Spake2
+		w := spake2.W(sp.Code, sp.ServerID, sp.Nameplate)
+		if got := fmt.Sprintf("%064x", w); got != sp.WHex {
+			t.Fatalf("spake2.W = %s, vectors %s", got, sp.WHex)
+		}
+		a := spake2.StartScalar(spake2.RoleA, []byte(sp.IdA), []byte(sp.IdB), w, new(big.Int).SetBytes(mustHex(t, sp.XHex)))
+		b := spake2.StartScalar(spake2.RoleB, []byte(sp.IdA), []byte(sp.IdB), w, new(big.Int).SetBytes(mustHex(t, sp.YHex)))
+		if hex.EncodeToString(a.Msg()) != sp.PAHex || hex.EncodeToString(b.Msg()) != sp.PBHex {
+			t.Fatalf("spake2 messages drifted")
+		}
+		ka, _ := a.Finish(b.Msg())
+		kb, _ := b.Finish(a.Msg())
+		if hex.EncodeToString(ka.Ke) != sp.KeHex || hex.EncodeToString(ka.ConfA) != sp.ConfAHex || hex.EncodeToString(kb.ConfB) != sp.ConfBHex {
+			t.Fatalf("spake2 key schedule drifted")
 		}
 	}
 

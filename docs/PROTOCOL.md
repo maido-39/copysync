@@ -244,22 +244,49 @@ Android: the "같은 네트워크에서 서버 검색" button on the pairing scr
 
 ## Pairing
 
-1. **Admin** generates a one-time code: `POST /admin/pairing` →
-   `{ otp, expiresAt, payload, qr }` where `payload` is:
-   `{ serverId, serverName, host, port, spkiPin, otp }` (also encoded as a QR).
-2. The new device verifies the server via `GET /pair/serverinfo`
-   (`{ serverId, serverName, spkiPin, proto }`) and pins `spkiPin`.
-3. The device redeems the code: `POST /pair/claim`
-   `{ otp, deviceName, platform, pubkey? }` over the pinned TLS connection →
-   `{ deviceId, token, serverId, serverName, e2e }`.
-
-OTPs are single-use and short-lived. The bearer `token` is returned once; the
-server stores only its HMAC.
+1. An admin mints a one-time pairing code in the admin UI (`POST /admin/pairing`).
+   The code is `"<nameplate>-<secret>"` — e.g. `042-12345678`: the 3-digit
+   **nameplate is public** (it only selects the pairing session), the 8-digit
+   **secret is the password**. The UI shows the code and a QR whose payload is
+   `{ serverId, serverName, host, port, spkiPin, otp }` (`otp` = the full code).
+2. The device pairs by one of two paths:
+   - **Pinned claim** (QR / manual pin): `POST /pair/claim { otp, deviceName,
+     platform }` over a connection pinned to the out-of-band `spkiPin`. Returns
+     `{ deviceId, token, serverId, serverName, e2e }` exactly once.
+   - **SPAKE2 claim** (no pin at hand): the code itself authenticates the server
+     via SPAKE2 (RFC 9382, P-256 / SHA-256 / HKDF-SHA256 / HMAC-SHA256):
+     ```
+     POST /pair/spake2/start  { nameplate, deviceName, pA }        → { sid, serverId, pB, confB }
+     POST /pair/spake2/finish { sid, confA, platform }              → { sealed }
+     ```
+     `pA = w·M + x·G`, `pB = w·N + y·G` (65-byte uncompressed SEC1, base64),
+     with `w = Argon2id(secret, salt = sha256("copysync-spake2|" + serverId + "|" + nameplate),
+     t=1, m=64 MiB, p=4, 64 bytes) mod n`. Identities: `A = deviceName`,
+     `B = serverId` (the device reads the public id from `GET /pair/serverinfo`
+     first and checks the `start` reply repeats it). Transcript and key schedule
+     exactly as the RFC (8-byte little-endian lengths; `Ke ‖ Ka = SHA-256(TT)`;
+     `KcA ‖ KcB = HKDF(Ka, "ConfirmationKeys")`; `confA/confB = HMAC(KcA/KcB, TT)`).
+     The device verifies `confB` **before** sending `confA`; the server verifies
+     `confA`, consumes the code, and answers with the claim result
+     `{ deviceId, token, serverId, serverName, spkiPin, e2e }` **sealed**
+     under `Ke` (AES-128-GCM, `nonce(12) ‖ ct‖tag`, AAD = `sid`). The device
+     stores `spkiPin` and pins every later connection to it.
+     Properties: an on-path attacker on the unauthenticated first connection
+     cannot pass confirmation, cannot read the token/pin, and learns nothing
+     about the code beyond one online guess per `start` (each `start` yields a
+     `confB` the caller can test exactly one guess against). Sessions live 90 s,
+     are single-use, at most 64 in flight and 3 per code; a code is **burnt**
+     after 5 `start`s or 3 failed `confA`s (an honest retry or two still fits). `GET /pair/serverinfo`'s `spkiPin` is informational only.
+3. All three clients (`copyctl pair` without `--pin`, the desktop agent/GUI/Tauri
+   with an empty pin field, Android manual pairing without a pin) use the SPAKE2
+   path; the QR flow keeps the pinned claim. Golden vectors for `W()` and a
+   fixed-scalar exchange live in `testdata/protocol-vectors.json` (`spake2`);
+   the Go and Kotlin implementations are additionally checked against the RFC's
+   own P-256 test vector.
 
 ## Security model (MVP)
 
-- **Transport**: self-signed TLS + SPKI-pin (trust-on-first-use anchored by the
-  out-of-band OTP/QR).
+- **Transport**: self-signed TLS + SPKI-pin. The pin is delivered out of band (QR / admin UI) or learnt authenticated through the SPAKE2 pairing exchange — there is no trust-on-first-use path.
 - **Device auth**: bearer token (HMAC-stored) presented in `hello` and on the
   blob channel.
 - **Admin**: session cookie (HttpOnly/Secure/SameSite=Strict) + bcrypt; forced
@@ -273,13 +300,9 @@ chunked/streaming AEAD for large E2E files (`aes-256-gcm-chunked`, additive: an
 `enc.alg` value, so `proto` stays `1`; receivers accept both framings) and
 bearer-token rotation (`token_rotate`).
 
-Pairing is still trust-on-first-use for the SPKI pin **when the pin is not
-supplied out of band**. A SPAKE2 PAKE would remove that, but there is no vetted
-Kotlin SPAKE2 implementation and a hand-rolled PAKE is riskier than the status
-quo, so instead the TOFU path is now *explicit*: every client refuses a pin-less
-pairing unless the user opts in (`copyctl pair --trust-first-use`,
-`copysync-agent pair --trust-first-use`, the "첫 연결 신뢰" checkbox in the desktop
-UIs); the QR / mDNS pairing flows always carry the pin and never hit TOFU.
+Pairing without an out-of-band pin uses **SPAKE2 (RFC 9382)** with the pairing
+code as the password (see Pairing). The QR / mDNS flows still carry the pin and
+use the pinned claim. There is no trust-on-first-use path left in any client.
 
 ## Versioning
 

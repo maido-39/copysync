@@ -137,7 +137,7 @@ internal fun PairingScreen(onPaired: () -> Unit) {
     ) {
         Text("기기 페어링", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "서버 관리자 화면에서 OTP를 생성해 입력하세요. 핀을 비우면 최초 접속 시 자동 신뢰합니다.",
+            "서버 관리자 화면에서 페어링 코드를 생성해 입력하세요(예: 042-12345678). 핀을 비우면 코드로 서버를 인증합니다(SPAKE2).",
             style = MaterialTheme.typography.bodySmall,
         )
         OutlinedTextField(server, { server = it }, label = { Text("서버 주소") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -160,7 +160,7 @@ internal fun PairingScreen(onPaired: () -> Unit) {
             )
         }) { Text("📷 QR 코드 스캔") }
         Text("— 또는 직접 입력 —", style = MaterialTheme.typography.bodySmall)
-        OutlinedTextField(otp, { otp = it }, label = { Text("OTP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(otp, { otp = it }, label = { Text("페어링 코드") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(name, { name = it }, label = { Text("기기 이름") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(pin, { pin = it }, label = { Text("SPKI 핀 (선택)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Button(enabled = !busy, onClick = { doPair() }) { Text(if (busy) "페어링 중…" else "페어링") }

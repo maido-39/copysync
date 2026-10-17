@@ -412,9 +412,8 @@ async fn pair(
     name: String,
     pin: String,
     e2e_pass: String,
-    trust_first_use: Option<bool>,
 ) -> Result<Status, String> {
-    let cfg = pairing::claim(&server, &pin, &otp, &name, &e2e_pass, trust_first_use.unwrap_or(false))
+    let cfg = pairing::claim(&server, &pin, &otp, &name, &e2e_pass)
         .await
         .map_err(|e| e.to_string())?;
     let path = app.state::<AppState>().cfg_path.clone();

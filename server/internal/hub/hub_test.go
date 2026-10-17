@@ -443,6 +443,27 @@ func TestBlobACLFollowsRouting(t *testing.T) {
 	if hs.h.AuthorizedForBlob(id, c.ID, hub.BlobSupply) {
 		t.Fatal("forged clip must not become the on-demand supplier")
 	}
+	// ...and must not widen the fetch ACL to the forger's targets either.
+	d := hs.device("D", "")
+	hs.connect(d, 8)
+	forged.ID, forged.Targets = "f3", model.Targets{Devices: []model.DeviceID{d.ID}}
+	hs.h.Route(forged)
+	if hs.h.AuthorizedForBlob(id, d.ID, hub.BlobFetch) {
+		t.Fatal("forged clip widened the ACL without possession proof")
+	}
+	// S-M3: once C has PUT the (hash-verified) bytes itself, a clip from C
+	// referencing the same id widens the ACL to C's targets — the holder keeps
+	// its claim.
+	hs.h.NoteBlobSupplied(id, c.ID)
+	forged.ID = "f4"
+	hs.h.Route(forged)
+	if !hs.h.AuthorizedForBlob(id, d.ID, hub.BlobFetch) || !hs.h.AuthorizedForBlob(id, c.ID, hub.BlobFetch) {
+		t.Fatal("supplier's clip must widen the ACL to its targets")
+	}
+	if !hs.h.AuthorizedForBlob(id, a.ID, hub.BlobSupply) || hs.h.AuthorizedForBlob(id, c.ID, hub.BlobSupply) {
+		t.Fatal("union must not transfer the on-demand claim")
+	}
+	waitFor(t, func() bool { return len(hs.st.acl(id)) == 4 }, "merged ACL persisted")
 }
 
 func TestSetPoolValidationAndRoster(t *testing.T) {
@@ -462,8 +483,12 @@ func TestSetPoolValidationAndRoster(t *testing.T) {
 			t.Fatalf("no presence with pool=work after set_pool")
 		}
 	}
+	// The pool is persisted by the async write worker: wait for it.
+	waitFor(t, func() bool { d, _, _ := hs.st.GetDevice(b.ID); return d.Pool == "work" }, "pool=work persisted")
 	// Over-long / control-character names are ignored.
 	hs.h.SetPool(b.ID, "bad\x00name")
+	_ = hs.h.Snapshot() // Run-goroutine round trip: the set_pool above has been handled
+	hs.h.FlushWrites()
 	if d, _, _ := hs.st.GetDevice(b.ID); d.Pool != "work" {
 		t.Fatalf("pool after invalid set_pool = %q, want work", d.Pool)
 	}

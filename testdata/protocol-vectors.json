@@ -7,7 +7,7 @@
     "samples": [
       {
         "plaintext": "hello 한글 ✓ vectors",
-        "rawB64": "Ium9ymXd4Rl1Q0mqydFAzEoUctV91yarxYtPVpAY7P1vI+3p8iwuNI8JdZ4JPbzEefzMLg=="
+        "rawB64": "AZZQeoLeUq+T9BKLbatT/AKuVhPkkyEn5fY7rKmDdST7U2Ho+lal0/PiYqrzCQ9LnIBLxw=="
       }
     ],
     "chunked": [
@@ -40,6 +40,21 @@
         "ciphertextHex": "112233445566778800100000b5ae5856e93fc0f45c7b70c9be0de99b7e7c6e3603"
       }
     ]
+  },
+  "spake2": {
+    "code": "12345678",
+    "serverId": "srv_vec_0001",
+    "nameplate": "042",
+    "wHex": "44e12dcbfcbe521a10a1b8beb61eab8dacd440034a1d5e6586da9fad9eb1c7c7",
+    "idA": "vec-device",
+    "idB": "srv_vec_0001",
+    "xHex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "yHex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "pAHex": "04ebe573121ff2e9f30eb6767b3fad7750a157b2efe5246e06d5a8da63ed691e136b6a2d5fc0309f64a5be6a5ca580e09edd007bbb905f12db140b9889e869a6df",
+    "pBHex": "04f5c62d1cc5b8ad67fa2f77aae65d9851de26fb265627d17192c73fc4ed57ed3030cf18c7e2306bdb028d826f1a0237c089ed140e3d3cc47cd5c1203a7e638010",
+    "keHex": "e7bc71059d8942779a8856ce44748893",
+    "confAHex": "f93c75bc316f15b07d8f9a9d5434d0c3afc47f37690fe44b505bac510df64639",
+    "confBHex": "2e23bf2abdbabbe2288cda4ab8fbaf11165cea176112cdd56b6962a46d9d1127"
   },
   "privacy": {
     "customPatterns": [

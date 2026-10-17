@@ -168,6 +168,11 @@ func (s *Server) handleBlobPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.TouchBlob(model.BlobID(id), s.now(), size, r.Header.Get("Content-Type"))
+	if s.hub != nil {
+		// Proof of possession (the store hashed the body): lets a later clip from
+		// this device widen the blob's ACL even if another origin holds it (S-M3).
+		s.hub.NoteBlobSupplied(model.BlobID(id), dev.ID)
+	}
 	s.blobWaiters.signal(id) // wake any on-demand GET waiting for this blob
 	s.dbgBlob("blob_put-accepted", "device", dev.ID, "id", id, "size", size)
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "size": size})

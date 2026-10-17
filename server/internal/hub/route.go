@@ -65,8 +65,38 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 		claimOK := true
 		if cur, exists := h.blobACL[ev.BlobID]; exists && cur.origin != ev.OriginDevice {
 			if _, online := h.clients[cur.origin]; online {
-				h.dbg("blob-claim-rejected", "blob", ev.BlobID, "holder", cur.origin, "attempted_by", ev.OriginDevice)
 				claimOK = false
+				if h.hasSupplied(ev.BlobID, ev.OriginDevice) {
+					// S-M3: the sender has uploaded these exact bytes itself (the
+					// store verified the hash), so it could share them anyway —
+					// widen the existing ACL to its targets without touching the
+					// holder's claim. Without that proof the clip is relayed but
+					// the blob stays unreachable to the new targets (404), which is
+					// the forgery defence.
+					merged := make([]model.DeviceID, 0, len(cur.allowed)+len(targets)+1)
+					for d := range cur.allowed {
+						merged = append(merged, d)
+					}
+					add := func(d model.DeviceID) {
+						if !cur.allowed[d] {
+							cur.allowed[d] = true
+							merged = append(merged, d)
+						}
+					}
+					add(ev.OriginDevice)
+					for _, d := range targets {
+						add(d.ID)
+					}
+					h.dbg("blob-acl-union", "blob", ev.BlobID, "holder", cur.origin, "supplier", ev.OriginDevice, "allowed", len(merged))
+					id, origin := ev.BlobID, cur.origin
+					h.async(func() {
+						if err := h.store.SetBlobACL(id, origin, merged); err != nil {
+							h.log.Warn("persist blob ACL (union) failed", "blob", id, "err", err)
+						}
+					})
+				} else {
+					h.dbg("blob-claim-rejected", "blob", ev.BlobID, "holder", cur.origin, "attempted_by", ev.OriginDevice)
+				}
 			}
 		}
 		if claimOK {

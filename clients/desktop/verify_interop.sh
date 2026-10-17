@@ -42,7 +42,9 @@ echo "  otp1=$OTP1  otp2=$OTP2"
 
 echo "=== pair goctl (copyctl) + rustdev (interop), same passphrase ==="
 "$CTL" pair --server "$BASE" --otp "$OTP1" --name goctl --pin "$PIN" --e2e-pass "$PASS" --config "$W/goctl.json" >/dev/null
-"$INTEROP" pair "$BASE" "$OTP2" rustdev "$W/rustdev.json" "$PASS" "$PIN"
+# rustdev pairs WITHOUT a pin → SPAKE2; the stored pin must equal the server's.
+"$INTEROP" pair "$BASE" "$OTP2" rustdev "$W/rustdev.json" "$PASS" ""
+grep -q "\"pin\": *\"$PIN\"" "$W/rustdev.json" && pass "SPAKE2 pin-less pairing learnt the server pin" || { fail "rustdev pin after SPAKE2 != server pin"; grep -o '"pin":[^,]*' "$W/rustdev.json"; }
 
 echo
 echo "=== TEST A: Rust --(E2E text)--> server --> copyctl ==="

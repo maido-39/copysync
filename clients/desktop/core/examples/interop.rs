@@ -34,9 +34,8 @@ async fn main() -> Result<()> {
             let out = arg(&args, 4)?;
             let e2e_pass = args.get(5).map(|s| s.as_str()).unwrap_or("");
             let pin = args.get(6).map(|s| s.as_str()).unwrap_or("");
-            // Test tooling: a pin may be omitted, so pin-less pairing explicitly opts into
-            // trust-on-first-use (the hardened claim() refuses it otherwise).
-            let cfg = pairing::claim(server, pin, otp, name, e2e_pass, pin.is_empty()).await?;
+            // Pin-less pairing runs SPAKE2 with the code as the password.
+            let cfg = pairing::claim(server, pin, otp, name, e2e_pass).await?;
             cfg.save(out)?;
             println!(
                 "paired device_id={} server_id={} e2e={}",

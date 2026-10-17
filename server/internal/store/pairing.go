@@ -59,6 +59,38 @@ func (s *Store) ClaimPairing(code string, now time.Time, dev model.Device, tok m
 	})
 }
 
+// GetPairingByNameplate returns the live (unconsumed, unexpired) code whose
+// public nameplate matches. Pairing codes are few, so a bucket scan is fine.
+func (s *Store) GetPairingByNameplate(nameplate string, now time.Time) (model.PairingCode, bool, error) {
+	var out model.PairingCode
+	found := false
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketPairing).ForEach(func(k, v []byte) error {
+			var p model.PairingCode
+			if json.Unmarshal(v, &p) == nil && p.Nameplate == nameplate && !p.Consumed() && !p.Expired(now) {
+				out, found = p, true
+			}
+			return nil
+		})
+	})
+	return out, found, err
+}
+
+// BurnPairing consumes a code without pairing (too many failed SPAKE2
+// confirmations: stop the online guessing attack against this code).
+func (s *Store) BurnPairing(code string, now time.Time) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		pb := tx.Bucket(bucketPairing)
+		var p model.PairingCode
+		found, err := getJSON(pb, []byte(code), &p)
+		if err != nil || !found {
+			return err
+		}
+		p.ConsumedAt = &now
+		return putJSON(pb, []byte(code), p)
+	})
+}
+
 // PurgePairing removes expired or consumed codes (periodic housekeeping).
 func (s *Store) PurgePairing(now time.Time) error {
 	return s.db.Update(func(tx *bolt.Tx) error {

@@ -14,6 +14,7 @@ pub mod e2e;
 pub mod engine;
 pub mod history;
 pub mod pairing;
+pub mod spake2;
 pub mod pinning;
 pub mod privacy;
 pub mod telemetry;

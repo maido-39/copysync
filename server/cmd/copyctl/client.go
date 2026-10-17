@@ -25,6 +25,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/syaro/copysync/internal/model"
 	"github.com/syaro/copysync/internal/protocol"
+	"github.com/syaro/copysync/internal/spake2"
 )
 
 // pinnedTLS builds a tls.Config that accepts exactly the certificate whose
@@ -81,6 +82,98 @@ func fetchServerInfoInsecure(serverURL string) (serverInfo, error) {
 	}
 	defer resp.Body.Close()
 	return si, json.NewDecoder(resp.Body).Decode(&si)
+}
+
+// spakePairing pairs WITHOUT a pin: the pairing code is the SPAKE2 password
+// (RFC 9382), so the server proves it knows the code before the device accepts
+// its SPKI pin, and the device token comes back sealed under the shared key. An
+// on-path attacker on this unpinned connection learns nothing and cannot pass.
+// code is "<nameplate>-<secret>" as shown by the admin UI / QR.
+func spakePairing(serverURL, code, name string) (Config, error) {
+	nameplate, _, ok := strings.Cut(code, "-")
+	if !ok || nameplate == "" {
+		return Config{}, fmt.Errorf("pairing code %q has no nameplate (expected NNN-XXXXXXXX); pass --pin to use the pinned claim", code)
+	}
+	c := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} // unauthenticated on purpose: SPAKE2 authenticates
+	base := strings.TrimRight(serverURL, "/")
+	// We need the server id for the transcript identities; it is public.
+	si, err := fetchServerInfoInsecure(serverURL)
+	if err != nil {
+		return Config{}, fmt.Errorf("could not fetch server info: %w", err)
+	}
+	st, err := spake2.Start(spake2.RoleA, []byte(name), []byte(si.ServerID), spake2.W(code[len(nameplate)+1:], si.ServerID, nameplate))
+	if err != nil {
+		return Config{}, err
+	}
+	body, _ := json.Marshal(map[string]string{"nameplate": nameplate, "deviceName": name, "pA": base64.StdEncoding.EncodeToString(st.Msg())})
+	resp, err := c.Post(base+"/pair/spake2/start", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return Config{}, err
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Config{}, fmt.Errorf("pair failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	var startRaw struct {
+		SID      string `json:"sid"`
+		ServerID string `json:"serverId"`
+		PB       string `json:"pB"`
+		ConfB    string `json:"confB"`
+	}
+	if err := json.Unmarshal(data, &startRaw); err != nil {
+		return Config{}, err
+	}
+	pB, err1 := base64.StdEncoding.DecodeString(startRaw.PB)
+	confB, err2 := base64.StdEncoding.DecodeString(startRaw.ConfB)
+	if err1 != nil || err2 != nil || startRaw.ServerID != si.ServerID {
+		return Config{}, fmt.Errorf("pair failed: malformed SPAKE2 response")
+	}
+	keys, err := st.Finish(pB)
+	if err != nil {
+		return Config{}, fmt.Errorf("pair failed: %w", err)
+	}
+	if err := keys.Verify(spake2.RoleA, confB); err != nil {
+		return Config{}, fmt.Errorf("pair failed: the server could not prove it knows this pairing code (wrong code, or someone in the middle)")
+	}
+	body, _ = json.Marshal(map[string]string{"sid": startRaw.SID, "confA": base64.StdEncoding.EncodeToString(keys.ConfA), "platform": "linux"})
+	resp, err = c.Post(base+"/pair/spake2/finish", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return Config{}, err
+	}
+	data, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Config{}, fmt.Errorf("pair failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	var fin struct {
+		Sealed string `json:"sealed"`
+	}
+	if err := json.Unmarshal(data, &fin); err != nil {
+		return Config{}, err
+	}
+	sealed, err := base64.StdEncoding.DecodeString(fin.Sealed)
+	if err != nil {
+		return Config{}, err
+	}
+	plain, err := spake2.OpenResult(keys.Ke, []byte(startRaw.SID), sealed)
+	if err != nil {
+		return Config{}, fmt.Errorf("pair failed: sealed result does not verify (tampered?)")
+	}
+	var r struct {
+		DeviceID   string `json:"deviceId"`
+		Token      string `json:"token"`
+		ServerID   string `json:"serverId"`
+		ServerName string `json:"serverName"`
+		SPKIPin    string `json:"spkiPin"`
+	}
+	if err := json.Unmarshal(plain, &r); err != nil {
+		return Config{}, err
+	}
+	if r.SPKIPin == "" {
+		return Config{}, fmt.Errorf("pair failed: server returned no pin")
+	}
+	return Config{ServerURL: serverURL, ServerName: r.ServerName, ServerID: r.ServerID, DeviceID: r.DeviceID, DeviceName: name, Token: r.Token, Pin: r.SPKIPin}, nil
 }
 
 // claimPairing redeems an OTP over the pinned connection and returns a Config.

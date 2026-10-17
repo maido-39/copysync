@@ -59,6 +59,28 @@ fn chunked_aead_matches_vectors() {
 }
 
 #[test]
+fn spake2_matches_vectors() {
+    use copysync_core::spake2::{scalar_from_bytes, w, Role, State};
+    let v = vectors();
+    let sp = &v["spake2"];
+    let g = |k: &str| sp[k].as_str().unwrap().to_string();
+    let ws = w(&g("code"), &g("serverId"), &g("nameplate"));
+    assert_eq!(hex::encode(ws.to_bytes()), g("wHex"), "W() derivation drifted");
+    let x = scalar_from_bytes(&hex::decode(g("xHex")).unwrap()).unwrap();
+    let y = scalar_from_bytes(&hex::decode(g("yHex")).unwrap()).unwrap();
+    let a = State::start_scalar(Role::A, g("idA").as_bytes(), g("idB").as_bytes(), ws, x);
+    let b = State::start_scalar(Role::B, g("idA").as_bytes(), g("idB").as_bytes(), ws, y);
+    assert_eq!(hex::encode(a.msg()), g("pAHex"));
+    assert_eq!(hex::encode(b.msg()), g("pBHex"));
+    let ka = a.finish(b.msg()).unwrap();
+    let kb = b.finish(a.msg()).unwrap();
+    assert_eq!(hex::encode(ka.ke), g("keHex"));
+    assert_eq!(hex::encode(ka.conf_a), g("confAHex"));
+    assert_eq!(hex::encode(kb.conf_b), g("confBHex"));
+    ka.verify(Role::A, &kb.conf_b).unwrap();
+}
+
+#[test]
 fn privacy_classifier_parity() {
     let v = vectors();
     let p = &v["privacy"];

@@ -993,7 +993,6 @@ struct App {
     pair_name: String,
     pair_pin: String,
     /// Explicit opt-in to trust-on-first-use when no pin is entered.
-    pair_tofu: bool,
     pair_e2e: String,
     pair_status: String,
     // pairing worker channel (Pair runs off-thread like DiscoverServers, since
@@ -1113,7 +1112,6 @@ impl App {
             pair_otp: String::new(),
             pair_name: "desktop".into(),
             pair_pin: String::new(),
-            pair_tofu: false,
             pair_e2e: String::new(),
             pair_status: String::new(),
             pair_rx: None,
@@ -2334,11 +2332,8 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.pair_name).desired_width(260.0));
                     ui.end_row();
                     ui.label("PIN");
-                    ui.add(egui::TextEdit::singleline(&mut self.pair_pin).desired_width(260.0));
-                    if self.pair_pin.trim().is_empty() {
-                        ui.checkbox(&mut self.pair_tofu, "핀 없이 처음 보는 서버를 신뢰 (TOFU — 중간자 공격에 취약)")
-                            .on_hover_text("관리자 화면 또는 페어링 QR에 표시된 SPKI 핀을 입력하는 것이 안전합니다.");
-                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.pair_pin).desired_width(260.0))
+                        .on_hover_text("비워 두면 페어링 코드로 서버를 인증합니다(SPAKE2). 관리자 화면/QR의 SPKI 핀을 넣으면 핀으로 고정 연결합니다.");
                     ui.end_row();
                     ui.label("E2E 암호");
                     ui.add(egui::TextEdit::singleline(&mut self.pair_e2e).password(true).desired_width(260.0));
@@ -2620,7 +2615,6 @@ impl App {
             otp: self.pair_otp.trim().to_string(),
             name: self.pair_name.trim().to_string(),
             pin: self.pair_pin.trim().to_string(),
-            trust_first_use: self.pair_tofu,
             e2e_pass: self.pair_e2e.clone(),
         };
         self.pair_status = "페어링 중…".into();

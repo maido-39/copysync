@@ -42,10 +42,24 @@ type TokenRecord struct {
 
 // PairingCode is a single-use OTP that bootstraps a device pairing.
 type PairingCode struct {
-	Code       string     `json:"code"`
+	// Code is the full one-time code the user sees: "<nameplate>-<secret>"
+	// (e.g. "042-12345678"). The nameplate is PUBLIC (it only selects the
+	// pairing session for the SPAKE2 exchange); the secret is the password.
+	Code string `json:"code"`
+	// Nameplate is the public prefix of Code (empty for codes minted before
+	// SPAKE2 pairing existed; those only work with the legacy pinned claim).
+	Nameplate  string     `json:"nameplate,omitempty"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	ExpiresAt  time.Time  `json:"expiresAt"`
 	ConsumedAt *time.Time `json:"consumedAt,omitempty"`
+}
+
+// Secret is the password part of Code (everything after the nameplate).
+func (p PairingCode) Secret() string {
+	if p.Nameplate != "" && len(p.Code) > len(p.Nameplate)+1 {
+		return p.Code[len(p.Nameplate)+1:]
+	}
+	return p.Code
 }
 
 // Expired reports whether the code is past its expiry.

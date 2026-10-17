@@ -97,6 +97,7 @@ type Hub struct {
 	roster     chan rosterReq
 	blobReq    chan blobReqMsg
 	blobAuth   chan blobAuthReq
+	supplied   chan blobSuppliedMsg
 	setPool    chan setPoolReq
 	evict      chan model.DeviceID
 
@@ -112,6 +113,12 @@ type Hub struct {
 	// fetch it (origin ∪ the referencing clip's targets), so a paired device can
 	// only pull blobs it was actually a recipient of. Owned by Run.
 	blobACL map[model.BlobID]blobACL
+	// blobSupplied records which devices have PUT a blob's full bytes (the store
+	// verifies the hash), i.e. provably possess it. A later clip from such a
+	// device referencing the same id widens the ACL to its targets (S-M3) even
+	// while another origin holds the claim — a forged clip without the bytes
+	// still cannot. Owned by Run; pruned with the ACL / on disconnect.
+	blobSupplied map[model.BlobID]map[model.DeviceID]bool
 
 	monMu     sync.Mutex                // guards the live-monitor subscribers + ring
 	monSubs   map[int]chan MonitorEvent // admin live-monitor subscribers
@@ -142,26 +149,28 @@ func New(store Store, log *slog.Logger, now Clock, serverID, serverName string) 
 		now = time.Now
 	}
 	h := &Hub{
-		store:      store,
-		log:        log,
-		now:        now,
-		serverID:   serverID,
-		serverName: serverName,
-		register:   make(chan registerReq),
-		unregister: make(chan *Client),
-		route:      make(chan routeReq),
-		roster:     make(chan rosterReq),
-		blobReq:    make(chan blobReqMsg),
-		blobAuth:   make(chan blobAuthReq),
-		setPool:    make(chan setPoolReq),
-		evict:      make(chan model.DeviceID),
-		clients:    make(map[model.DeviceID]*Client),
-		onDemand:   make(map[model.BlobID]model.DeviceID),
-		blobACL:    make(map[model.BlobID]blobACL),
-		monSubs:    make(map[int]chan MonitorEvent),
-		writes:     make(chan func(), 4096),
-		writesDone: make(chan struct{}),
-		devDirty:   true,
+		store:        store,
+		log:          log,
+		now:          now,
+		serverID:     serverID,
+		serverName:   serverName,
+		register:     make(chan registerReq),
+		unregister:   make(chan *Client),
+		route:        make(chan routeReq),
+		roster:       make(chan rosterReq),
+		blobReq:      make(chan blobReqMsg),
+		blobAuth:     make(chan blobAuthReq),
+		supplied:     make(chan blobSuppliedMsg),
+		setPool:      make(chan setPoolReq),
+		evict:        make(chan model.DeviceID),
+		clients:      make(map[model.DeviceID]*Client),
+		onDemand:     make(map[model.BlobID]model.DeviceID),
+		blobACL:      make(map[model.BlobID]blobACL),
+		blobSupplied: make(map[model.BlobID]map[model.DeviceID]bool),
+		monSubs:      make(map[int]chan MonitorEvent),
+		writes:       make(chan func(), 4096),
+		writesDone:   make(chan struct{}),
+		devDirty:     true,
 	}
 	// Prime the settings snapshot from the store so the very first route/register
 	// has a value; on error we fall back to defaults rather than a nil pointer.
@@ -298,6 +307,8 @@ func (h *Hub) Run(ctx context.Context) {
 			r.reply <- h.snapshot()
 		case r := <-h.blobReq:
 			r.reply <- h.handleBlobRequest(r.id)
+		case m := <-h.supplied:
+			h.noteSupplied(m.id, m.dev)
 		case r := <-h.blobAuth:
 			r.reply <- h.handleBlobAuth(r.id, r.dev, r.mode)
 		case r := <-h.setPool:

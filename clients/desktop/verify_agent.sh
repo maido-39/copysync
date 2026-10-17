@@ -68,7 +68,16 @@ OTP1=$(mint_otp); OTP2=$(mint_otp)
 # file checks in C2) exercise the encrypted path.
 PASS="agent-e2e-pass-$RANDOM"
 "$CTL" pair --server "$BASE" --otp "$OTP1" --name goctl --pin "$PIN" --e2e-pass "$PASS" --config "$W/goctl.json" >/dev/null || fail "copyctl pair"
-"$AGENT" pair --server "$BASE" --otp "$OTP2" --name rustagent --pin "$PIN" --e2e "$PASS" >"$W/pair.out" 2>&1 || { fail "agent pair"; cat "$W/pair.out"; }
+# The agent pairs WITHOUT a pin: SPAKE2 with the code as the password must
+# deliver the server's real pin authenticated.
+"$AGENT" pair --server "$BASE" --otp "$OTP2" --name rustagent --e2e "$PASS" >"$W/pair.out" 2>&1 || { fail "agent pair (SPAKE2)"; cat "$W/pair.out"; }
+grep -q "\"pin\": *\"$PIN\"" "$XDG_CONFIG_HOME/copysync/config.json" && pass "SPAKE2 pairing learnt the correct SPKI pin without TOFU" || { fail "pin after SPAKE2 pairing != server pin"; grep -o '"pin":[^,]*' "$XDG_CONFIG_HOME/copysync/config.json"; }
+# Wrong code → refused with pairing_invalid (not merely rate-limited: let the
+# per-IP pairing limiter — 1 req/2s, burst 5 — refill first), nothing stored.
+napp 6
+"$CTL" pair --server "$BASE" --otp "999-00000000" --name badctl --config "$W/bad.json" >"$W/badpair.out" 2>&1 && fail "pairing with an unknown code succeeded"
+grep -q "pairing_invalid" "$W/badpair.out" && pass "unknown pairing code refused with pairing_invalid" || { fail "unexpected refusal"; cat "$W/badpair.out"; }
+[ -e "$W/bad.json" ] && fail "config written for a failed pairing" || pass "no config written for a failed pairing"
 napp 4
 "$AGENT" status | grep -q '"connected":true' && pass "agent connected after pairing" || { fail "agent not connected"; "$AGENT" status; }
 CFG="$XDG_CONFIG_HOME/copysync/config.json"

@@ -41,6 +41,7 @@ type Server struct {
 
 	loginLimiter *ipLimiter
 	pairLimiter  *ipLimiter
+	spake        spakeSessions // in-flight SPAKE2 pairing exchanges
 
 	blobWaiters *blobWaiters
 
@@ -146,6 +147,8 @@ func (s *Server) Handler() http.Handler {
 	// Device pairing (public, rate-limited).
 	mux.HandleFunc("GET /pair/serverinfo", s.handleServerInfo)
 	mux.HandleFunc("POST /pair/claim", s.handlePairClaim)
+	mux.HandleFunc("POST /pair/spake2/start", s.handleSpakeStart)
+	mux.HandleFunc("POST /pair/spake2/finish", s.handleSpakeFinish)
 
 	// Admin authentication.
 	mux.HandleFunc("POST /admin/login", s.handleLogin)

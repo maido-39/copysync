@@ -25,6 +25,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 x509-parser = "0.16"
 
 argon2 = "0.5"
+# SPAKE2 (RFC 9382) pairing: P-256 arithmetic + HKDF/HMAC-SHA256.
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "std"] }
+hkdf = "0.12"
+hmac = "0.12"
 aes-gcm = { version = "0.10", features = ["aes", "std"] }
 rand = "0.8"
 time = { version = "0.3", features = ["formatting"] }

@@ -166,6 +166,19 @@ cd clients/android && ./gradlew :app:testDebugUnitTest
 
 ---
 
+### Windows 전용: RDP 클립보드 행 재현 테스트
+
+```bash
+# Windows 호스트에서 (Linux/macOS에서는 컴파일 체크만 됨)
+cd clients/desktop && cargo test -p copysync-core --test win_hung_owner
+```
+
+지연 렌더 포맷을 등록한 뒤 메시지 펌프를 멈춘 클립보드 소유자(= 세션이 끊긴 rdpclip.exe)를
+테스트가 직접 만들어, `read_blocked()`가 소유 프로세스명과 함께 감지하고 워커 스레드의 읽기가
+실제로 블록되는지 확인합니다(약 10초). 실제 RDP 세션 끊김 분기(`WTSDisconnected`)는 RDP
+세션에서 `COPYSYNC_DEBUG=1`로 실행한 뒤 세션을 끊고 `engine.log`의 `reads SUSPENDED` 로그로
+확인하세요.
+
 ## 5. 트러블슈팅
 
 - **Android에서 내가 복사한 게 안 올라감** → READ_LOGS/오버레이 권한 부여 후 **앱 재실행** 했는지 확인(가장 흔한 원인).

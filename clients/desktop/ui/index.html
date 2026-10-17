@@ -119,10 +119,9 @@
           <label>서버 주소<input id="p-server" placeholder="https://192.168.0.10:8443" /></label>
           <div class="row"><button id="discover-btn" type="button">같은 네트워크에서 서버 검색</button></div>
           <div id="discover-list"></div>
-          <label>OTP<input id="p-otp" placeholder="8자리 코드" /></label>
+          <label>페어링 코드<input id="p-otp" placeholder="예: 042-12345678" /></label>
           <label>기기 이름<input id="p-name" value="desktop" /></label>
-          <label>SPKI 핀 (관리자 화면/QR에 표시)<input id="p-pin" placeholder="base64" /></label>
-          <label class="inline"><input type="checkbox" id="p-tofu" /> 핀 없이 처음 보는 서버를 신뢰 (TOFU — 첫 연결 중간자 공격에 취약)</label>
+          <label>SPKI 핀 (선택 — 비우면 코드로 서버를 인증합니다)<input id="p-pin" placeholder="base64" /></label>
           <label>E2E 암호문 (선택)<input id="p-e2e" type="password" placeholder="모든 기기에서 동일하게" /></label>
           <button id="pair-btn" class="primary">페어링</button>
           <p id="pair-msg" class="msg"></p>
