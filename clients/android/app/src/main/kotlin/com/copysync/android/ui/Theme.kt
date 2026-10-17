@@ -32,13 +32,16 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -46,7 +49,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.copysync.android.data.Settings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 
@@ -158,6 +163,33 @@ fun CopySyncTheme(content: @Composable () -> Unit) {
     }
 }
 
+/** One decoded wallpaper shared by the live background and the crop preview. */
+private object BgBitmapCache {
+    @Volatile var path: String? = null
+    @Volatile var bmp: ImageBitmap? = null
+}
+
+/**
+ * Decode the wallpaper OFF the main thread, once per path. Both ThemeBackground
+ * and CropPreview used to decode the same JPEG synchronously inside composition
+ * (twice, on the UI thread) on every path change.
+ */
+@Composable
+private fun rememberBgBitmap(path: String?): ImageBitmap? {
+    val cached = if (path != null && BgBitmapCache.path == path) BgBitmapCache.bmp else null
+    val state by produceState(initialValue = cached, path) {
+        if (value == null && !path.isNullOrEmpty()) {
+            val b = withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+            }
+            BgBitmapCache.path = path
+            BgBitmapCache.bmp = b
+            value = b
+        }
+    }
+    return state
+}
+
 @Composable
 private fun ThemeBackground(dark: Boolean) {
     val path by ThemeState.bgPath.collectAsState()
@@ -166,9 +198,7 @@ private fun ThemeBackground(dark: Boolean) {
     val zoom by ThemeState.zoom.collectAsState()
     val bx by ThemeState.biasX.collectAsState()
     val by by ThemeState.biasY.collectAsState()
-    val bmp = remember(path) {
-        runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
-    } ?: return
+    val bmp = rememberBgBitmap(path) ?: return
     Image(
         bitmap = bmp, contentDescription = null,
         modifier = Modifier.fillMaxSize().blur(blurR.dp).graphicsLayer { scaleX = zoom; scaleY = zoom },
@@ -244,7 +274,7 @@ private fun ThemeSlider(label: String, value: Float, min: Float, max: Float, onC
 
 @Composable
 private fun CropPreview(path: String, zoom: Float, bx: Float, by: Float, onPan: (Float, Float) -> Unit) {
-    val bmp = remember(path) { runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull() } ?: return
+    val bmp = rememberBgBitmap(path) ?: return
     androidx.compose.foundation.layout.Box(
         Modifier.fillMaxWidth().height(130.dp).clip(RoundedCornerShape(10.dp))
             .pointerInput(Unit) {
@@ -265,8 +295,15 @@ private fun CropPreview(path: String, zoom: Float, bx: Float, by: Float, onPan: 
 
 /** Copy a picked image into app storage (downscaled JPEG) and return its path. */
 private fun saveBgImage(ctx: Context, uri: Uri): String? = runCatching {
-    val raw = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
     val max = 1600
+    // Decode bounds first and subsample: a 108 MP camera photo decoded at full
+    // resolution is a ~400 MB bitmap (OOM) just to be shrunk to 1600 px.
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= max || bounds.outHeight / (sample * 2) >= max) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val raw = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
     val sc = minOf(1f, max.toFloat() / maxOf(raw.width, raw.height))
     val scaled = if (sc < 1f) Bitmap.createScaledBitmap(raw, (raw.width * sc).toInt(), (raw.height * sc).toInt(), true) else raw
     val f = File(ctx.filesDir, "themebg.jpg")
