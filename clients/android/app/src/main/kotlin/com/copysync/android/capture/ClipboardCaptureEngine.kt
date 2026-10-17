@@ -71,33 +71,56 @@ class ClipboardCaptureEngine(
         return if (f.exists()) f else null
     }
 
+    /** A trailing read is already scheduled for the current debounce window. */
+    private val trailingPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private fun trigger() {
         if (worker.isShutdown) return
         // A single copy makes the system deny every background listener at once;
-        // collapse that burst into one read.
+        // collapse that burst into one read. Inside the window the trigger is NOT
+        // dropped (that permanently lost the second of two copies < 350 ms apart —
+        // e.g. an inbound clip applied to the clipboard followed by the user's own
+        // copy; measured: exactly every 2nd of 100 rapid copies): one TRAILING read
+        // is scheduled for the end of the window instead.
         val now = SystemClock.elapsedRealtime()
-        if (now - lastTriggerAt < DEBOUNCE_MS) return
+        val sinceLast = now - lastTriggerAt
+        if (sinceLast < DEBOUNCE_MS) {
+            if (trailingPending.compareAndSet(false, true)) {
+                val delay = DEBOUNCE_MS - sinceLast
+                worker.execute {
+                    try { Thread.sleep(delay) } catch (_: InterruptedException) { }
+                    trailingPending.set(false)
+                    lastTriggerAt = SystemClock.elapsedRealtime()
+                    DebugLog.i("clipboard change trigger (trailing)")
+                    readAndEmit()
+                }
+            }
+            return
+        }
         lastTriggerAt = now
         DebugLog.i("clipboard change trigger")
-        worker.execute {
-            val captured = readClip()
-            if (captured == null) {
-                lastStatus = "read blocked/empty"
-                DebugLog.i("capture: read blocked/empty")
-                return@execute
-            }
-            val key = captured.dedupKey()
-            if (guard.seenRecently(key)) {
-                lastStatus = "echo-suppressed"
-                DebugLog.i("capture: echo-suppressed")
-                return@execute
-            }
-            guard.mark(key)
-            lastActivitySha = key
-            lastStatus = "captured"
-            DebugLog.i("capture: emitting ${captured.describe()}")
-            onCaptured(captured)
+        worker.execute { readAndEmit() }
+    }
+
+    /** One capture pass on the worker thread: read, echo-suppress, emit. */
+    private fun readAndEmit() {
+        val captured = readClip()
+        if (captured == null) {
+            lastStatus = "read blocked/empty"
+            DebugLog.i("capture: read blocked/empty")
+            return
         }
+        val key = captured.dedupKey()
+        if (guard.seenRecently(key)) {
+            lastStatus = "echo-suppressed"
+            DebugLog.i("capture: echo-suppressed")
+            return
+        }
+        guard.mark(key)
+        lastActivitySha = key
+        lastStatus = "captured"
+        DebugLog.i("capture: emitting ${captured.describe()}")
+        onCaptured(captured)
     }
 
     fun readClip(): Captured? {

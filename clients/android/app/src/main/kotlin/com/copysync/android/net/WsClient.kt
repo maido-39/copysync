@@ -60,6 +60,7 @@ class WsClient(private val client: OkHttpClient) {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                failed = true
                 connected.value = false
                 // Include the exception type + any HTTP status so pin/token/handshake
                 // failures are distinguishable in the Debug tab.
@@ -78,6 +79,9 @@ class WsClient(private val client: OkHttpClient) {
 
     /** Set once onOpen fired; a socket that never opened is cancelled, not closed. */
     @Volatile private var wasOpen = false
+    /** Set by onFailure so the connect loop can stop waiting for an open that will never come. */
+    @Volatile var failed = false
+        private set
 
     fun close() {
         val w = ws

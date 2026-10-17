@@ -753,7 +753,9 @@ class SyncService : Service() {
                         })
 
                         var waited = 0
-                        while (isActive && !w.connected.value && waited < 8000 && netGeneration.get() == genAtBuild) {
+                        // `failed` lets a refused/failed dial break out of the 8s open-wait at
+                        // once instead of burning the whole window (reconnect took ~10s).
+                        while (isActive && !w.connected.value && !w.failed && waited < 8000 && netGeneration.get() == genAtBuild) {
                             delay(200); waited += 200
                         }
                         if (w.connected.value) { backoff = 1000L; DebugLog.v("ws") { "connected; backoff reset to 1000ms" } }
@@ -993,7 +995,7 @@ class SyncService : Service() {
                         dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, ev.blobId!!, nm, ev.size, ev.mime.firstOrNull() ?: "", enc = ev.enc != null))
                         Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, ev.mime.firstOrNull() ?: "*/*", ev.enc != null)
                         SyncState.lastEvent.value = "↓ $nm (download)"
-                        DebugLog.i("received file metadata: $nm (${ev.size} bytes, onDemand=true, e2e=${ev.enc != null})")
+                        DebugLog.i("received file metadata: $nm (${ev.size} bytes, onDemand=${ev.onDemand}, e2e=${ev.enc != null})")
                     }
                     else -> DebugLog.i("ignoring unsupported clip (mime=${ev.mime})")
                 }
