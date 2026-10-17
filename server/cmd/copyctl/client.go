@@ -236,30 +236,57 @@ func (c *Client) sendText(ctx context.Context, conn *websocket.Conn, text string
 	return ev.ID, writeMsg(ctx, conn, protocol.TypeClip, ev)
 }
 
-func (c *Client) sendBlob(ctx context.Context, conn *websocket.Conn, content []byte, mimeType, name string, targets model.Targets) (string, error) {
+// uploadedBlob is an eager blob that has been PUT to the server and is ready to
+// be advertised with a clip frame.
+type uploadedBlob struct {
+	id   model.BlobID
+	sha  string // sha256 of the uploaded payload (ciphertext when E2E)
+	size int64  // plaintext size
+	enc  *model.EncMeta
+}
+
+// uploadBlob seals (E2E) and PUTs content over HTTP. It needs no control
+// channel, so callers can do it BEFORE connecting the WebSocket: this single-
+// goroutine client does not read the socket while a PUT is in flight, and a PUT
+// that outlasts the server's ping window (a stalled disk made a 50 KB PUT take
+// 50 s) got the connection reaped by the idle watchdog and the clip lost.
+func (c *Client) uploadBlob(content []byte) (uploadedBlob, error) {
 	payload := content
 	var enc *model.EncMeta
 	if c.key != nil {
 		raw, err := seal(c.key, content)
 		if err != nil {
-			return "", err
+			return uploadedBlob{}, err
 		}
 		payload = raw
 		enc = &model.EncMeta{Alg: e2eAlg, KeyID: c.kid}
 	}
 	bid, err := c.putBlob(payload)
 	if err != nil {
-		return "", err
+		return uploadedBlob{}, err
 	}
 	sum := sha256.Sum256(payload)
+	return uploadedBlob{id: bid, sha: hex.EncodeToString(sum[:]), size: int64(len(content)), enc: enc}, nil
+}
+
+// advertiseBlob sends the clip frame for an already-uploaded blob; returns the clip id.
+func (c *Client) advertiseBlob(ctx context.Context, conn *websocket.Conn, b uploadedBlob, mimeType, name string, targets model.Targets) (string, error) {
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
 	ev := model.ClipEvent{
 		ID: newID(), Seq: c.nextSeq(), TS: time.Now().Format(time.RFC3339), Mime: []string{mimeType},
-		Name: name, BlobID: bid, Size: int64(len(content)), Sha256: hex.EncodeToString(sum[:]), Enc: enc, Targets: targets,
+		Name: name, BlobID: b.id, Size: b.size, Sha256: b.sha, Enc: b.enc, Targets: targets,
 	}
 	return ev.ID, writeMsg(ctx, conn, protocol.TypeClip, ev)
+}
+
+func (c *Client) sendBlob(ctx context.Context, conn *websocket.Conn, content []byte, mimeType, name string, targets model.Targets) (string, error) {
+	b, err := c.uploadBlob(content)
+	if err != nil {
+		return "", err
+	}
+	return c.advertiseBlob(ctx, conn, b, mimeType, name, targets)
 }
 
 func (c *Client) putBlob(content []byte) (model.BlobID, error) {
@@ -412,22 +439,29 @@ func mimeOf(path string) string {
 
 // sendLazyClip advertises a file as on-demand (no upload) and remembers it so a
 // later blob_request from the server can be served.
-func (c *Client) sendLazyClip(ctx context.Context, conn *websocket.Conn, path string, size int64, targets model.Targets) (model.BlobID, error) {
+// lazyClip is an advertised on-demand blob: its content address and the clip
+// id the server will ack.
+type lazyClip struct {
+	id     model.BlobID
+	clipID string
+}
+
+func (c *Client) sendLazyClip(ctx context.Context, conn *websocket.Conn, path string, size int64, targets model.Targets) (lazyClip, error) {
 	if c.key != nil {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return "", err
+			return lazyClip{}, err
 		}
 		raw, err := seal(c.key, data)
 		if err != nil {
-			return "", err
+			return lazyClip{}, err
 		}
 		sum := sha256.Sum256(raw)
 		hexsum := hex.EncodeToString(sum[:])
 		bid := model.BlobID("sha256:" + hexsum)
 		ctPath := filepath.Join(os.TempDir(), "copyctl-e2e-"+hexsum)
 		if err := os.WriteFile(ctPath, raw, 0o600); err != nil {
-			return "", err
+			return lazyClip{}, err
 		}
 		c.holdFile(bid, ctPath)
 		ev := model.ClipEvent{
@@ -435,11 +469,11 @@ func (c *Client) sendLazyClip(ctx context.Context, conn *websocket.Conn, path st
 			Mime: []string{mimeOf(path)}, Name: filepath.Base(path), BlobID: bid,
 			Size: size, Sha256: hexsum, OnDemand: true, Enc: &model.EncMeta{Alg: e2eAlg, KeyID: c.kid}, Targets: targets,
 		}
-		return bid, writeMsg(ctx, conn, protocol.TypeClip, ev)
+		return lazyClip{id: bid, clipID: ev.ID}, writeMsg(ctx, conn, protocol.TypeClip, ev)
 	}
 	sum, err := fileSHA256(path)
 	if err != nil {
-		return "", err
+		return lazyClip{}, err
 	}
 	bid := model.BlobID("sha256:" + sum)
 	c.holdFile(bid, path)
@@ -448,7 +482,7 @@ func (c *Client) sendLazyClip(ctx context.Context, conn *websocket.Conn, path st
 		Mime: []string{mimeOf(path)}, Name: filepath.Base(path), BlobID: bid,
 		Size: size, Sha256: sum, OnDemand: true, Targets: targets,
 	}
-	return bid, writeMsg(ctx, conn, protocol.TypeClip, ev)
+	return lazyClip{id: bid, clipID: ev.ID}, writeMsg(ctx, conn, protocol.TypeClip, ev)
 }
 
 // serveLoop reads frames and answers blob_request by uploading the held file.

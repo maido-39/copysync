@@ -155,33 +155,66 @@ func cmdSend(args []string) error {
 		size := st.Size()
 		// Over the server threshold → advertise on demand (no upload) and stay to serve.
 		if hello.OnDemandThreshold > 0 && size > hello.OnDemandThreshold {
+			if hello.BlobCap > 0 && size > hello.BlobCap {
+				return fmt.Errorf("%s is %d bytes, over the server's blob cap (%d) — not sent", filepath.Base(*file), size, hello.BlobCap)
+			}
 			bid, err := cl.sendLazyClip(ctx, conn, *file, size, targets)
 			if err != nil {
 				return err
 			}
-			cl.hist.append("out", cfg.DeviceID, "(file on-demand) "+filepath.Base(*file), string(bid))
-			fmt.Printf("sent %s on demand (%d bytes > %d threshold) as %s\n", filepath.Base(*file), size, hello.OnDemandThreshold, bid)
+			// The server acks the advertisement like any clip — and may REJECT it
+			// (`too_large`). Before this the ack was never read (the serve loop
+			// discards non-blob_request frames) and copyctl sat "holding the file"
+			// forever for a clip nobody would ever pull.
+			ack, err := cl.waitAck(ctx, conn, bid.clipID)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("sent %s on demand (%d bytes > %d threshold) as %s → status=%s%s\n", filepath.Base(*file), size, hello.OnDemandThreshold, bid.id, ack.Status, ackReason(ack))
+			if ack.Status == protocol.AckRejected {
+				return fmt.Errorf("server rejected the clip (%s)", ack.Message)
+			}
+			cl.hist.append("out", cfg.DeviceID, "(file on-demand) "+filepath.Base(*file), string(bid.id))
 			fmt.Println("holding the file; serving when another device requests it. Ctrl-C to stop.")
 			if err := cl.serveLoop(ctx, conn); err != nil && ctx.Err() == nil {
 				return err
 			}
 			return nil
 		}
-		// Small file → eager upload.
+		// Small file → eager upload. Upload over HTTP FIRST, with the control
+		// channel closed: this goroutine cannot answer WS pings while the PUT is
+		// in flight, so a slow PUT (> ~40 s) used to get the socket reaped and
+		// the clip lost. Then reconnect to advertise + collect the ack.
+		if hello.BlobCap > 0 && size > hello.BlobCap {
+			return fmt.Errorf("%s is %d bytes, over the server's blob cap (%d) — not sent", filepath.Base(*file), size, hello.BlobCap)
+		}
 		data, err := os.ReadFile(*file)
 		if err != nil {
 			return err
 		}
-		id, err := cl.sendBlob(ctx, conn, data, mimeOf(*file), filepath.Base(*file), targets)
+		_ = conn.CloseNow()
+		blob, err := cl.uploadBlob(data)
 		if err != nil {
 			return err
 		}
-		cl.hist.append("out", cfg.DeviceID, "(file) "+filepath.Base(*file), "")
+		conn, _, err = cl.connect(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.CloseNow()
+		id, err := cl.advertiseBlob(ctx, conn, blob, mimeOf(*file), filepath.Base(*file), targets)
+		if err != nil {
+			return err
+		}
 		ack, err := cl.waitAck(ctx, conn, id)
 		if err != nil {
 			return err
 		}
 		fmt.Printf("sent %s → status=%s queuedFor=%v%s\n", id, ack.Status, ack.QueuedFor, ackReason(ack))
+		if ack.Status == protocol.AckRejected {
+			return fmt.Errorf("server rejected the clip (%s)", ack.Message)
+		}
+		cl.hist.append("out", cfg.DeviceID, "(file) "+filepath.Base(*file), "")
 		return nil
 	}
 
@@ -198,12 +231,16 @@ func cmdSend(args []string) error {
 		if err != nil {
 			return err
 		}
-		cl.hist.append("out", cfg.DeviceID, *text, "")
 		ack, err := cl.waitAck(ctx, conn, id)
 		if err != nil {
 			return err
 		}
 		fmt.Printf("sent %s → status=%s queuedFor=%v%s\n", id, ack.Status, ack.QueuedFor, ackReason(ack))
+		if ack.Status == protocol.AckRejected {
+			// Non-zero exit so scripts notice; not recorded in history either.
+			return fmt.Errorf("server rejected the clip (%s)", ack.Message)
+		}
+		cl.hist.append("out", cfg.DeviceID, *text, "")
 		return nil
 	}
 	return fmt.Errorf("provide --text or --file")
