@@ -1136,6 +1136,9 @@ fn main() -> Result<()> {
         Some("send") => client_send(&Request::SendText {
             text: args.get(2..).map(|r| r.join(" ")).unwrap_or_default(),
         }),
+        Some("send-file") => client_send(&Request::SendFile {
+            path: args.get(2).cloned().context("send-file <path>")?,
+        }),
         Some("pair") => {
             let r = &args[2..];
             client_send(&Request::Pair {
@@ -1148,7 +1151,7 @@ fn main() -> Result<()> {
             })
         }
         Some(other) => {
-            eprintln!("usage: copysync-agent [serve|status|pair --server URL --otp CODE [--name N] [--pin B64 | --trust-first-use] [--e2e PASS]|send <text>|history|watch|discover|reconnect] (got {other:?})");
+            eprintln!("usage: copysync-agent [serve|status|pair --server URL --otp CODE [--name N] [--pin B64 | --trust-first-use] [--e2e PASS]|send <text>|send-file <path>|history|watch|discover|reconnect] (got {other:?})");
             std::process::exit(2);
         }
     }

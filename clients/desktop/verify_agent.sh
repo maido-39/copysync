@@ -64,8 +64,11 @@ APID=$!; PIDS+=("$APID"); napp 2
 echo
 echo "=== C: CLI pairing + relay both ways ==="
 OTP1=$(mint_otp); OTP2=$(mint_otp)
-"$CTL" pair --server "$BASE" --otp "$OTP1" --name goctl --pin "$PIN" --config "$W/goctl.json" >/dev/null || fail "copyctl pair"
-"$AGENT" pair --server "$BASE" --otp "$OTP2" --name rustagent --pin "$PIN" >"$W/pair.out" 2>&1 || { fail "agent pair"; cat "$W/pair.out"; }
+# Both sides share an E2E passphrase so the relay checks below (and the chunked
+# file checks in C2) exercise the encrypted path.
+PASS="agent-e2e-pass-$RANDOM"
+"$CTL" pair --server "$BASE" --otp "$OTP1" --name goctl --pin "$PIN" --e2e-pass "$PASS" --config "$W/goctl.json" >/dev/null || fail "copyctl pair"
+"$AGENT" pair --server "$BASE" --otp "$OTP2" --name rustagent --pin "$PIN" --e2e "$PASS" >"$W/pair.out" 2>&1 || { fail "agent pair"; cat "$W/pair.out"; }
 napp 4
 "$AGENT" status | grep -q '"connected":true' && pass "agent connected after pairing" || { fail "agent not connected"; "$AGENT" status; }
 CFG="$XDG_CONFIG_HOME/copysync/config.json"
@@ -82,6 +85,44 @@ MSG2="hello-from-copyctl-$RANDOM"
 "$CTL" send --text "$MSG2" --config "$W/goctl.json" >/dev/null 2>&1
 napp 2
 "$AGENT" history | grep -q "$MSG2" && pass "copyctl → agent text in history" || { fail "agent history lacks copyctl text"; "$AGENT" history | head -c 600; }
+
+echo
+echo "=== C2: chunked E2E files both ways through the real engine (> 4 MiB ⇒ aes-256-gcm-chunked) ==="
+# agent → copyctl: 6 MiB. Over the 5 MiB on-demand threshold, so the engine
+# streams the chunked ciphertext into a parked file (park_sealed_stream),
+# advertises on demand, and serves it when copyctl pulls.
+head -c $((6*1024*1024)) /dev/urandom > "$W/big.bin"
+ORIG_BIG=$(sha256sum "$W/big.bin" | cut -d' ' -f1)
+"$CTL" watch --config "$W/goctl.json" --save-dir "$W/recvBig" >"$W/watchBig.log" 2>&1 &
+WPID=$!; PIDS+=("$WPID"); napp 2
+"$AGENT" send-file "$W/big.bin" >/dev/null 2>&1 || fail "agent send-file rejected"
+napp 8
+SAVED=$(ls -S "$W"/recvBig/*.blob 2>/dev/null | head -1)
+if [ -n "$SAVED" ] && [ "$(sha256sum "$SAVED" | cut -d' ' -f1)" = "$ORIG_BIG" ]; then
+  pass "agent → copyctl 6 MiB E2E file (on-demand, chunked, sha match)"
+else
+  fail "agent → copyctl 6 MiB file"; tail -5 "$W/watchBig.log" | sed 's/^/    /'; grep -E "blob|send" "$XDG_CONFIG_HOME/copysync/logs/engine.log" | tail -8 | sed 's/^/    /'
+fi
+EXP=$((12 + 6*1024*1024 + 6*16))
+STORED=$(find "$W/data" -type f -path '*blobs*' -size +6000000c | head -1)
+[ -n "$STORED" ] && [ "$(stat -c%s "$STORED")" -eq "$EXP" ] && pass "server holds chunked ciphertext only ($EXP B)" || fail "stored size $(stat -c%s "$STORED" 2>/dev/null) != $EXP"
+[ -z "$(ls -A "$XDG_DATA_HOME/copysync/on-demand" 2>/dev/null)" ] && pass "parked ciphertext removed after serving" || fail "on-demand dir not empty: $(ls "$XDG_DATA_HOME/copysync/on-demand")"
+kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; napp 1
+# copyctl → agent: 4.5 MiB eager (chunked, under the threshold). The engine
+# downloads straight to a temp file, decrypts it disk-to-disk and renames it
+# into the downloads folder.
+head -c $((9*512*1024+7)) /dev/urandom > "$W/big2.bin"
+ORIG_BIG2=$(sha256sum "$W/big2.bin" | cut -d' ' -f1)
+timeout 60 "$CTL" send --file "$W/big2.bin" --config "$W/goctl.json" >"$W/sendBig2.log" 2>&1
+napp 6
+DL="$XDG_DATA_HOME/copysync/downloads/big2.bin"
+if [ -f "$DL" ] && [ "$(sha256sum "$DL" | cut -d' ' -f1)" = "$ORIG_BIG2" ]; then
+  pass "copyctl → agent 4.5 MiB E2E file landed in downloads (streamed decrypt, sha match)"
+else
+  fail "copyctl → agent 4.5 MiB file"; cat "$W/sendBig2.log" | sed 's/^/    /'; grep -E "blob|recv" "$XDG_CONFIG_HOME/copysync/logs/engine.log" | tail -8 | sed 's/^/    /'
+fi
+[ -z "$(ls -A "$XDG_DATA_HOME/copysync/inbound" 2>/dev/null)" ] && pass "no inbound temp files left behind" || fail "inbound dir not empty: $(ls "$XDG_DATA_HOME/copysync/inbound")"
+"$AGENT" history | grep -q 'downloads/big2.bin' && pass "history row for the received file" || fail "history lacks big2.bin"
 
 echo
 echo "=== D: reconnect after server restart ==="
