@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Headless end-to-end check of the NATIVE desktop daemon (copysync-agent) against
+# a throwaway Go server + copyctl peer: IPC socket permissions, single instance,
+# stale-socket reclaim, CLI pairing, relay both ways, reconnect after a server
+# restart, unauthorized → long backoff, SIGTERM cleanup. Linux-only (the
+# clipboard itself is not exercised — there is no display).
+#
+#   bash clients/desktop/verify_agent.sh [path/to/copysync-agent]
+set -u
+export PATH=/home/syaro/.local/go/bin:$PATH
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+SRV=$ROOT/server
+AGENT=${1:-$ROOT/clients/desktop/target/release/copysync-agent}
+PORT=8479
+W=$(mktemp -d /tmp/cs-agent.XXXXXX)
+export XDG_CONFIG_HOME=$W/xdg_config XDG_DATA_HOME=$W/xdg_data XDG_RUNTIME_DIR=$W/rt COPYSYNC_DEBUG=1
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+napp(){ timeout "$1" tail -f /dev/null 2>/dev/null || true; }
+pass(){ echo "  PASS: $1"; }
+fail(){ echo "  FAIL: $1"; FAILED=1; }
+FAILED=0
+PIDS=()
+cleanup(){ for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$W"; }
+trap cleanup EXIT
+[ -x "$AGENT" ] || { echo "agent binary not found: $AGENT (cargo build --release -p copysync-agent)"; exit 1; }
+
+echo "=== build go binaries ==="
+( cd "$SRV" && go build -o "$W/copysyncd" ./cmd/copysyncd && go build -o "$W/copyctl" ./cmd/copyctl ) || exit 1
+CTL="$W/copyctl"
+start_server(){
+  COPYSYNC_DATA_DIR=$W/data COPYSYNC_HTTPS_ADDR=":$PORT" COPYSYNC_SERVER_NAME="AgentSrv" COPYSYNC_ADMIN_PASS=changeme \
+    "$W/copysyncd" >>"$W/s.log" 2>&1 &
+  SPID=$!; PIDS+=("$SPID")
+  curl -ks --retry 40 --retry-delay 1 --retry-connrefused https://127.0.0.1:$PORT/healthz >/dev/null
+}
+echo "=== start server on :$PORT ==="
+start_server
+PIN=$(grep -oP 'spkiPin="\K[^"]+' "$W/s.log" | head -1)
+BASE="https://127.0.0.1:$PORT"
+curl -ks -c "$W/jar" -X POST "$BASE/admin/login" -H 'Content-Type: application/json' -d '{"username":"admin","password":"changeme"}' >/dev/null
+curl -ks -b "$W/jar" -X POST "$BASE/admin/password" -H 'X-CopySync-CSRF: 1' -H 'Content-Type: application/json' -d '{"current":"changeme","new":"changeme-strong-1"}' >/dev/null
+mint_otp(){ curl -ks -b "$W/jar" -X POST "$BASE/admin/pairing" -H 'X-CopySync-CSRF: 1' | grep -oP '"otp":"\K[^"]+' | head -1; }
+
+echo
+echo "=== A: daemon up, socket permissions, status ==="
+"$AGENT" serve >"$W/agent1.out" 2>&1 &
+APID=$!; PIDS+=("$APID"); napp 2
+SOCK="$XDG_RUNTIME_DIR/copysync/agent.sock"
+[ -S "$SOCK" ] && pass "socket created at $SOCK" || { fail "no socket at $SOCK"; cat "$W/agent1.out"; }
+[ "$(stat -c %a "$SOCK" 2>/dev/null)" = "600" ] && pass "socket mode 0600" || fail "socket mode $(stat -c %a "$SOCK" 2>/dev/null)"
+[ "$(stat -c %a "$XDG_RUNTIME_DIR/copysync")" = "700" ] && pass "socket dir 0700" || fail "socket dir mode"
+"$AGENT" status | grep -q '"paired":false' && pass "status: not paired" || fail "status reply"
+
+echo
+echo "=== B: single instance + stale-socket reclaim ==="
+"$AGENT" serve >"$W/agent2.out" 2>&1; RC=$?
+[ $RC -ne 0 ] && grep -q "already running" "$W/agent2.out" && pass "second instance refused" || { fail "second instance not refused (rc=$RC)"; cat "$W/agent2.out"; }
+kill -9 "$APID"; wait "$APID" 2>/dev/null; napp 1
+[ -S "$SOCK" ] && pass "kill -9 left a stale socket file (expected)" || echo "  note: no stale file after kill -9"
+"$AGENT" serve >"$W/agent3.out" 2>&1 &
+APID=$!; PIDS+=("$APID"); napp 2
+"$AGENT" status >/dev/null 2>&1 && pass "new daemon reclaimed the socket" || { fail "daemon did not come up after stale socket"; cat "$W/agent3.out"; }
+
+echo
+echo "=== C: CLI pairing + relay both ways ==="
+OTP1=$(mint_otp); OTP2=$(mint_otp)
+"$CTL" pair --server "$BASE" --otp "$OTP1" --name goctl --pin "$PIN" --config "$W/goctl.json" >/dev/null || fail "copyctl pair"
+"$AGENT" pair --server "$BASE" --otp "$OTP2" --name rustagent --pin "$PIN" >"$W/pair.out" 2>&1 || { fail "agent pair"; cat "$W/pair.out"; }
+napp 4
+"$AGENT" status | grep -q '"connected":true' && pass "agent connected after pairing" || { fail "agent not connected"; "$AGENT" status; }
+CFG="$XDG_CONFIG_HOME/copysync/config.json"
+[ "$(stat -c %a "$CFG" 2>/dev/null)" = "600" ] && pass "config.json 0600" || fail "config.json mode $(stat -c %a "$CFG" 2>/dev/null)"
+[ -e "$CFG.tmp" ] && fail "leftover config.json.tmp" || pass "no temp file left by atomic save"
+"$CTL" watch --config "$W/goctl.json" --save-dir "$W/recv" >"$W/watch.log" 2>&1 &
+WPID=$!; PIDS+=("$WPID"); napp 2
+MSG="hello-from-agent-$RANDOM"
+"$AGENT" send "$MSG" >/dev/null
+napp 2
+grep -qF "text: $MSG" "$W/watch.log" && pass "agent → copyctl text" || { fail "copyctl did not receive agent text"; cat "$W/watch.log"; }
+kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; napp 1
+MSG2="hello-from-copyctl-$RANDOM"
+"$CTL" send --text "$MSG2" --config "$W/goctl.json" >/dev/null 2>&1
+napp 2
+"$AGENT" history | grep -q "$MSG2" && pass "copyctl → agent text in history" || { fail "agent history lacks copyctl text"; "$AGENT" history | head -c 600; }
+
+echo
+echo "=== D: reconnect after server restart ==="
+kill -TERM "$SPID"; wait "$SPID" 2>/dev/null; napp 3
+"$AGENT" status | grep -q '"connected":false' && pass "status shows disconnected while server down" || fail "status still connected with server down"
+start_server; napp 6
+"$AGENT" status | grep -q '"connected":true' && pass "reconnected after server restart" || { fail "did not reconnect"; "$AGENT" status; }
+
+echo
+echo "=== E: unauthorized → long backoff, not a tight loop ==="
+DEVID=$(grep -oP '"deviceId":\s*"\K[^"]+' "$CFG" | head -1)
+curl -ks -b "$W/jar" -X DELETE "$BASE/admin/devices/$DEVID" -H 'X-CopySync-CSRF: 1' >/dev/null
+napp 6
+ENG="$XDG_CONFIG_HOME/copysync/logs/engine.log"
+grep -q "unauthorized" "$ENG" && pass "engine saw unauthorized" || fail "no unauthorized in engine.log"
+grep -q "waiting 300000ms" "$ENG" && pass "backoff is 300s after unauthorized" || { fail "no 300s backoff"; grep "backoff" "$ENG" | tail -3; }
+
+echo
+echo "=== F: SIGTERM removes the socket file ==="
+kill -TERM "$APID"; napp 2
+[ -e "$SOCK" ] && fail "socket file survived SIGTERM" || pass "SIGTERM cleaned up the socket file"
+
+echo
+if [ $FAILED -eq 0 ]; then echo "ALL AGENT TESTS PASSED ✓"; else echo "SOME AGENT TESTS FAILED ✗"; fi
+exit $FAILED

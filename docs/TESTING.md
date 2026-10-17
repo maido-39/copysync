@@ -149,6 +149,10 @@ cargo test -p copysync-core
 # Rust ↔ Go 실제 E2E 상호운용 (서버를 임시 포트에 띄워 텍스트/파일 왕복)
 bash clients/desktop/verify_interop.sh
 
+# 데스크톱 데몬(copysync-agent) 헤드리스 시나리오: 소켓 권한·단일 인스턴스·stale 소켓 회수·
+# CLI 페어링·양방향 릴레이·서버 재시작 재접속·unauthorized 300s 백오프·SIGTERM 정리
+cargo build --release -p copysync-agent && bash clients/desktop/verify_agent.sh
+
 # Android: JVM 단위 테스트 (프로토콜 벡터 — E2E KDF/AEAD·privacy 분류·프레임 필드명 패리티)
 cd clients/android && ./gradlew :app:testDebugUnitTest
 ```
