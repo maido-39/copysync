@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import com.copysync.android.capture.SourceCache
 import com.copysync.android.data.Settings
+import com.copysync.android.sync.DebugLog
 import com.copysync.android.sync.SyncService
 import kotlin.concurrent.thread
 
@@ -34,7 +35,14 @@ class ShareActivity : ComponentActivity() {
         Toast.makeText(this, "CopySync: sending ${uris.size} item(s)…", Toast.LENGTH_SHORT).show()
         thread {
             for (uri in uris) {
-                val b = SourceCache.cache(ctx, uri) ?: continue
+                val b = SourceCache.cache(ctx, uri)
+                if (b == null) {
+                    // A provider we cannot read (no URI grant, or a DocumentsProvider
+                    // that insists on ACTION_OPEN_DOCUMENT) used to fail silently.
+                    DebugLog.w("share: cannot read $uri — skipped (no read permission / unsupported provider)")
+                    runOnUiThread { Toast.makeText(ctx, "공유된 항목을 읽을 수 없습니다", Toast.LENGTH_SHORT).show() }
+                    continue
+                }
                 SyncService.shareFile(ctx, b.sha, b.name, b.mime, b.size)
             }
             runOnUiThread { finish() }
