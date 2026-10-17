@@ -138,6 +138,26 @@ chmod +x copyctl-linux-amd64
 ./copyctl-linux-amd64 discover       # mDNS로 서버 찾기
 ```
 
+### 자동 검증 (개발자용, 이 저장소에서)
+```bash
+# 서버 + copyctl: 단위/통합 테스트 (hub 라우팅·큐 peek/ack·ACL, 전송 계층, 프로토콜 벡터)
+cd server && go vet ./... && go test -race ./...
+
+# 데스크톱 core: 단위 테스트 + 프로토콜 벡터 (clients/desktop, conda env csdesk)
+cargo test -p copysync-core
+
+# Rust ↔ Go 실제 E2E 상호운용 (서버를 임시 포트에 띄워 텍스트/파일 왕복)
+bash clients/desktop/verify_interop.sh
+
+# Android: JVM 단위 테스트 (프로토콜 벡터 — E2E KDF/AEAD·privacy 분류·프레임 필드명 패리티)
+cd clients/android && ./gradlew :app:testDebugUnitTest
+```
+
+`testdata/protocol-vectors.json`은 세 구현(Go/Rust/Kotlin)이 **같은 파일**로 검증하는
+골든 벡터입니다. E2E 샘플(암호문)은 Go에서 생성합니다 — 프로토콜을 바꾸면
+`COPYSYNC_WRITE_VECTORS=1 go test ./cmd/copyctl -run TestProtocolVectors` 로 재생성한 뒤
+나머지 두 테스트가 통과하는지 확인하세요.
+
 ---
 
 ## 5. 트러블슈팅
@@ -147,3 +167,6 @@ chmod +x copyctl-linux-amd64
 - **핀 불일치(MITM 경고)** → 서버 데이터 볼륨을 지우면 인증서/핀이 재생성됩니다. 그러면 모든 기기 재페어링 필요.
 - **다른 서브넷/WireGuard** → mDNS 검색 대신 서버 IP를 직접 입력.
 - **E2E인데 "복호화 불가"** → 기기들 암호문이 동일한지 확인.
+- **서버가 E2E 필수인데 어떤 기기에서 보낸 게 아무 데도 안 감** → 그 기기에 E2E 패스프레이즈가 없음. 클라이언트가 "서버가 클립을 거부(E2E 필요)" 경고를 띄웁니다.
+- **"인증 거부/다시 페어링" 안내** → 서버에서 기기가 삭제되었거나 토큰이 만료됨. Android는 동기화 서비스를 멈추고 배너를 띄우며, 데스크톱은 5분 간격으로만 재시도합니다. 페어링 해제 후 다시 페어링.
+- **RDP 세션에서 가끔 복사가 안 넘어감** → 데스크톱에서 `COPYSYNC_DEBUG=1`로 실행하고 `logs/engine.log`에 `gen: retry`·`clipboard busy` 라인이 찍히는지 확인(클립보드 잠금 재시도가 동작 중이라는 뜻). 계속 실패하면 로그를 첨부해 보고.

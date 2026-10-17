@@ -49,9 +49,18 @@ Every control-channel frame is:
 | `maxMsg` | int | max control-frame size in bytes |
 | `blobCap` | int | max blob size in bytes |
 | `onDemandThreshold` | int | files ≤ this are uploaded eagerly; larger ones are advertised on demand |
+| `pools` | string[] | share pools available on this server (always includes `default`) |
+| `pool` | string | the caller's current pool |
 
 After `hello_ok`, the server immediately replays any **queued** clips (see
 *Offline queue*), then live traffic begins.
+
+Clients MUST honour the advertised limits before sending (the server cannot
+answer an oversized frame with an error — it closes the socket, code 1009):
+a `clip` frame larger than `maxMsg` is refused locally and the user is told; a
+file larger than `blobCap` is not advertised. When `e2e` is `true` and the
+client has no passphrase, every plaintext clip will be `rejected` — clients
+warn the user up front rather than letting copies silently go nowhere.
 
 ### `hello_err` (server → client) — handshake rejected, then close
 `{ "code": "...", "message": "..." }` — codes: `bad_hello`, `unauthorized`.
@@ -78,7 +87,23 @@ The server relays a `clip` to its targets (excluding the origin) and **queues**
 it for any offline targets.
 
 ### `ack` (server → client) — disposition of a sent clip
-`{ "id": "...", "status": "relayed"|"queued"|"rejected", "queuedFor": [ids] }`
+`{ "id": "...", "status": "relayed"|"queued"|"rejected", "queuedFor": [ids], "message": "..." }`
+
+`message` is set on `rejected` and is machine-readable: `e2e_required` (E2E is
+enforced and the clip carried plaintext) or `bad_blob_id` (`blobId` is not a
+well-formed `sha256:<64 hex>`). Clients surface a rejection to the user; a
+`relayed`/`queued` ack is also how a sender knows a text clip really reached the
+server (a successful socket write alone does not — the link may be half-open).
+Desktop clients keep recently sent text clips until acked and re-send the
+≤60s-old ones after a reconnect.
+
+### `token_rotate` (server → client) — a re-issued bearer token
+`{ "token": "..." }` — sent right after `hello_ok` when the device's token is
+older than the server's `tokenRotateDays`. The client MUST persist the new token
+before its next connection. The server keeps the previous token valid (a grace
+hash) until the device first authenticates with the new one, so a client that
+crashes between receiving and persisting is never locked out; it simply gets a
+fresh `token_rotate` on the next connect.
 
 ### `blob_request` (server → client) — upload an on-demand blob now
 `{ "id": "sha256:<hex>" }` — sent to the **origin** of an on-demand clip when
@@ -113,8 +138,14 @@ idempotently by `(originDeviceId, seq, sha256)`.
 
 If a target device is offline, the server stores the `clip` in a **bounded
 per-device FIFO queue** (default depth 200, TTL 72h). On the device's next
-`hello`, the server replays the queued clips in order, then clears the queue.
-Oldest items are trimmed when the depth cap is exceeded.
+`hello`, the server replays the queued clips in order — the first batch before
+any live clip, the rest paged in behind it — and removes each item from the
+store **only after its frame has been written to the device's socket**. A
+connection that drops mid-replay therefore loses nothing: the unwritten tail is
+replayed on the next connect. A clip routed to the device in the window between
+the replay and its registration is picked up by the same mechanism instead of
+waiting for yet another reconnect. Oldest items are trimmed when the depth cap
+is exceeded. (Delivery is at-least-once; receivers deduplicate by content hash.)
 
 ## Blob channel (server Pass B)
 
@@ -147,15 +178,22 @@ without a third-party AEAD library):
 - text → `inlineText` = base64(nonce‖ct), and `sha256` = sha256(ciphertext);
 - files → the blob bytes ARE the sealed blob and `blobId = sha256(ciphertext)`.
 
-`enc = { alg: "aes-256-gcm", keyId }` marks the clip (`keyId` = truncated
-sha256 of the key, for fast mismatch detection). Because the server already never
+`enc = { alg: "aes-256-gcm", keyId }` marks the clip (`keyId` = first 16 hex of
+sha256(key), for fast mismatch detection). Because the server already never
 inspects payloads, it relays and stores **only ciphertext** — it is
-zero-knowledge. Receivers with the matching key decrypt; others see only
-ciphertext. Server-originated admin broadcast is disabled while E2E is on.
+zero-knowledge for *content*. Receivers with the matching key decrypt; others
+see only ciphertext. Server-originated admin broadcast is disabled while E2E is
+on, and a plaintext clip sent to an E2E-enforcing server is `rejected`
+(`e2e_required`).
 
-(Implemented and verified in `copyctl`: text, eager files, and on-demand large
-files all round-trip; the on-disk blob store holds only ciphertext. The Android
-client port is next.)
+What the server still sees under E2E (metadata): the clip `id`/`seq`/`ts`, the
+origin and targets, `mime`, `size`, the ciphertext hash, and — for files — the
+file **name** (`name` is not encrypted by any client). The admin monitor masks
+it; treat file names as metadata when choosing them.
+
+All three clients (Go `copyctl`, the Rust desktop core, Android) implement the
+same KDF/AEAD and are held to the shared test vectors in
+`testdata/protocol-vectors.json` (see TESTING.md).
 
 ## Discovery (mDNS / DNS-SD)
 
@@ -198,13 +236,14 @@ server stores only its HMAC.
   password change on first login; CSRF header on mutating requests; rate-limited
   login and pairing.
 
-## Reserved for Stage 3 (E2E)
+## Stage 3 status
 
-When `e2e` is on, clients encrypt clip payloads with XChaCha20-Poly1305 under a
-shared device-group key (delivered wrapped during pairing). The server then sees
-only metadata (`enc`, `size`, `sha256` of ciphertext) and relays opaquely; it
-cannot preview content or broadcast on the user's behalf. Pairing may be upgraded
-to a SPAKE2 PAKE to remove trust-on-first-use.
+Implemented: E2E (AES-256-GCM, passphrase-derived group key — see above) and
+bearer-token rotation (`token_rotate`). Still open: upgrading pairing to a
+SPAKE2 PAKE to remove the trust-on-first-use pin exchange (blocked on a vetted
+Kotlin SPAKE2 implementation). Chunked/streaming AEAD for very large E2E files
+(today a file is one GCM message, so sender and receiver hold it in memory) is
+a planned, incompatible change and will bump `proto`.
 
 ## Versioning
 

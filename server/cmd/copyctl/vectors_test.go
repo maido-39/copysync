@@ -1,0 +1,260 @@
+package main
+
+// Cross-implementation protocol vectors. The SAME file (testdata/
+// protocol-vectors.json at the repo root) is checked by this Go test, by the
+// Rust core (clients/desktop/core/tests/vectors.rs) and by the Android unit
+// test (clients/android/app/src/test/.../ProtocolVectorsTest.kt), so a drift in
+// any port of the wire format, the E2E KDF/AEAD, or the privacy classifier
+// fails a test instead of surfacing as "Android can't decrypt desktop clips".
+//
+// Regenerate the E2E section (the sealed sample uses a random nonce) with:
+//   COPYSYNC_WRITE_VECTORS=1 go test ./cmd/copyctl -run TestProtocolVectors
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/syaro/copysync/internal/model"
+	"github.com/syaro/copysync/internal/privacy"
+	"github.com/syaro/copysync/internal/protocol"
+)
+
+const vectorsPath = "../../../testdata/protocol-vectors.json"
+
+type vectors struct {
+	E2E struct {
+		Passphrase string `json:"passphrase"`
+		ServerID   string `json:"serverId"`
+		KeyHex     string `json:"keyHex"`
+		KeyID      string `json:"keyId"`
+		Samples    []struct {
+			Plaintext string `json:"plaintext"`
+			RawB64    string `json:"rawB64"` // nonce(12) || ciphertext || tag(16), standard base64
+		} `json:"samples"`
+	} `json:"e2e"`
+	Privacy struct {
+		CustomPatterns []string `json:"customPatterns"`
+		Cases          []struct {
+			Text  string  `json:"text"`
+			Label *string `json:"label"` // null = not sensitive
+		} `json:"cases"`
+	} `json:"privacy"`
+	Frames []struct {
+		Name   string          `json:"name"`
+		Frame  string          `json:"frame"`
+		Type   string          `json:"type"`
+		Expect json.RawMessage `json:"expect"`
+	} `json:"frames"`
+}
+
+func str(s string) *string { return &s }
+
+// seed is the hand-written part of the vector file; the generator fills in the
+// derived E2E material and asserts the privacy expectations against this port.
+func seed() vectors {
+	var v vectors
+	v.E2E.Passphrase = "secret-pass-한글"
+	v.E2E.ServerID = "srv_vec_0001"
+	v.E2E.Samples = append(v.E2E.Samples, struct {
+		Plaintext string `json:"plaintext"`
+		RawB64    string `json:"rawB64"`
+	}{Plaintext: "hello 한글 ✓ vectors"})
+	v.Privacy.CustomPatterns = []string{`^sk-[A-Za-z0-9]{20,}$`}
+	for _, c := range []struct {
+		t string
+		l *string
+	}{
+		{"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----", str("private key")},
+		{"otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example", str("OTP secret")},
+		{"4111 1111 1111 1111", str("payment card")},
+		{"Xk9#mP2$vL8@qR4!", str("password-like")},
+		{"sk-abcdefghijklmnopqrstuvwxyz1234", str("custom pattern")},
+		{"https://example.com/some/path?x=1&y=2", nil},
+		{"alice@example.com", nil},
+		{"/usr/local/bin/copysync", nil},
+		{"The quick brown fox jumps over the lazy dog", nil},
+		{"hello", nil},
+		{"안녕하세요 오늘 회의는 3시입니다", nil},
+		{"", nil},
+	} {
+		v.Privacy.Cases = append(v.Privacy.Cases, struct {
+			Text  string  `json:"text"`
+			Label *string `json:"label"`
+		}{c.t, c.l})
+	}
+	clipAll := `{"t":"clip","d":{"id":"c1","originDeviceId":"dev_a","seq":7,"ts":"2026-09-11T12:00:00Z","mime":["text/plain"],"inlineText":"hi","size":2,"sha256":"8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4","targets":"all"}}`
+	clipTargets := `{"t":"clip","d":{"id":"c2","originDeviceId":"dev_a","seq":8,"ts":"2026-09-11T12:00:01Z","mime":["image/png"],"blobId":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"shot.png","onDemand":true,"size":1234,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","targets":["dev_b","dev_c"],"enc":{"alg":"aes-256-gcm","keyId":"00112233aabbccdd","nonce":""}}}`
+	helloOk := `{"t":"hello_ok","d":{"serverId":"srv_vec_0001","serverName":"Vec","e2e":true,"you":{"id":"dev_a","name":"A","platform":"linux","pool":""},"roster":[],"maxMsg":65536,"blobCap":104857600,"onDemandThreshold":5242880,"pools":["default","work"],"pool":"default"}}`
+	ack := `{"t":"ack","d":{"id":"c1","status":"rejected","message":"e2e_required"}}`
+	add := func(name, frame, typ, expect string) {
+		v.Frames = append(v.Frames, struct {
+			Name   string          `json:"name"`
+			Frame  string          `json:"frame"`
+			Type   string          `json:"type"`
+			Expect json.RawMessage `json:"expect"`
+		}{name, frame, typ, json.RawMessage(expect)})
+	}
+	add("clip-all", clipAll, "clip", `{"id":"c1","originDeviceId":"dev_a","seq":7,"inlineText":"hi","targetsAll":true}`)
+	add("clip-targets-blob", clipTargets, "clip", `{"id":"c2","blobId":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","onDemand":true,"targets":["dev_b","dev_c"],"encKeyId":"00112233aabbccdd"}`)
+	add("hello-ok", helloOk, "hello_ok", `{"serverId":"srv_vec_0001","e2e":true,"maxMsg":65536,"onDemandThreshold":5242880,"pool":"default","pools":["default","work"]}`)
+	add("ack-rejected", ack, "ack", `{"id":"c1","status":"rejected","message":"e2e_required"}`)
+	return v
+}
+
+func TestProtocolVectors(t *testing.T) {
+	var v vectors
+	if os.Getenv("COPYSYNC_WRITE_VECTORS") == "1" {
+		v = seed()
+		key := deriveKey(v.E2E.Passphrase, v.E2E.ServerID)
+		v.E2E.KeyHex = hex.EncodeToString(key)
+		v.E2E.KeyID = keyID(key)
+		for i := range v.E2E.Samples {
+			raw, err := seal(key, []byte(v.E2E.Samples[i].Plaintext))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.E2E.Samples[i].RawB64 = base64.StdEncoding.EncodeToString(raw)
+		}
+		b, _ := json.MarshalIndent(v, "", "  ")
+		if err := os.MkdirAll(filepath.Dir(vectorsPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(vectorsPath, append(b, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("wrote %s", vectorsPath)
+	}
+	data, err := os.ReadFile(vectorsPath)
+	if err != nil {
+		t.Skipf("vectors file missing (%v); generate with COPYSYNC_WRITE_VECTORS=1", err)
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+
+	// E2E: KDF + fingerprint + AEAD open must agree byte-for-byte across ports.
+	key := deriveKey(v.E2E.Passphrase, v.E2E.ServerID)
+	if got := hex.EncodeToString(key); got != v.E2E.KeyHex {
+		t.Fatalf("deriveKey = %s, vectors %s", got, v.E2E.KeyHex)
+	}
+	if got := keyID(key); got != v.E2E.KeyID {
+		t.Fatalf("keyID = %s, vectors %s", got, v.E2E.KeyID)
+	}
+	for _, s := range v.E2E.Samples {
+		raw, err := base64.StdEncoding.DecodeString(s.RawB64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pt, err := open(key, raw)
+		if err != nil || string(pt) != s.Plaintext {
+			t.Fatalf("open = %q/%v, want %q", pt, err, s.Plaintext)
+		}
+		// round trip through this port's seal as well
+		raw2, _ := seal(key, []byte(s.Plaintext))
+		if pt2, err := open(key, raw2); err != nil || string(pt2) != s.Plaintext {
+			t.Fatalf("seal/open round trip failed: %v", err)
+		}
+	}
+
+	// Privacy classifier parity.
+	custom, errs := privacy.CompilePatterns(v.Privacy.CustomPatterns)
+	if len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	for _, c := range v.Privacy.Cases {
+		got := privacy.Classify(c.Text, custom)
+		switch {
+		case c.Label == nil && got != 0:
+			t.Errorf("Classify(%q) = %s, want not sensitive", c.Text, got.Label())
+		case c.Label != nil && (got == 0 || got.Label() != *c.Label):
+			t.Errorf("Classify(%q) = %v, want %s", c.Text, got, *c.Label)
+		}
+	}
+
+	// Wire frames: field names + union encodings.
+	for _, f := range v.Frames {
+		env, err := protocol.DecodeEnvelope([]byte(f.Frame))
+		if err != nil || env.T != f.Type {
+			t.Fatalf("%s: envelope type %q err %v", f.Name, env.T, err)
+		}
+		var exp map[string]any
+		_ = json.Unmarshal(f.Expect, &exp)
+		switch f.Type {
+		case "clip":
+			var ev model.ClipEvent
+			if err := env.Decode(&ev); err != nil {
+				t.Fatalf("%s: %v", f.Name, err)
+			}
+			if ev.ID != exp["id"] {
+				t.Errorf("%s: id %q", f.Name, ev.ID)
+			}
+			if o, ok := exp["originDeviceId"]; ok && string(ev.OriginDevice) != o {
+				t.Errorf("%s: origin %q", f.Name, ev.OriginDevice)
+			}
+			if s, ok := exp["seq"]; ok && float64(ev.Seq) != s {
+				t.Errorf("%s: seq %d", f.Name, ev.Seq)
+			}
+			if s, ok := exp["inlineText"]; ok && ev.InlineText != s {
+				t.Errorf("%s: inlineText %q", f.Name, ev.InlineText)
+			}
+			if a, ok := exp["targetsAll"]; ok && ev.Targets.All != a {
+				t.Errorf("%s: targets.all %v", f.Name, ev.Targets.All)
+			}
+			if ids, ok := exp["targets"].([]any); ok {
+				if len(ev.Targets.Devices) != len(ids) || ev.Targets.All {
+					t.Errorf("%s: targets %v", f.Name, ev.Targets)
+				}
+			}
+			if b, ok := exp["blobId"]; ok && string(ev.BlobID) != b {
+				t.Errorf("%s: blobId %q", f.Name, ev.BlobID)
+			}
+			if od, ok := exp["onDemand"]; ok && ev.OnDemand != od {
+				t.Errorf("%s: onDemand %v", f.Name, ev.OnDemand)
+			}
+			if k, ok := exp["encKeyId"]; ok && (ev.Enc == nil || ev.Enc.KeyID != k) {
+				t.Errorf("%s: enc.keyId %v", f.Name, ev.Enc)
+			}
+			// Re-encoding keeps the camelCase names + the targets union.
+			again, _ := json.Marshal(ev)
+			for _, must := range []string{`"originDeviceId"`, `"inlineText"`, `"sha256"`, `"targets"`} {
+				if !containsBytes(again, must) && (must != `"inlineText"` || ev.InlineText != "") {
+					t.Errorf("%s: re-encoded frame lacks %s: %s", f.Name, must, again)
+				}
+			}
+		case "hello_ok":
+			var ok protocol.HelloOK
+			if err := env.Decode(&ok); err != nil {
+				t.Fatalf("%s: %v", f.Name, err)
+			}
+			if ok.ServerID != exp["serverId"] || ok.E2E != exp["e2e"] || float64(ok.MaxMsg) != exp["maxMsg"] ||
+				float64(ok.OnDemandThreshold) != exp["onDemandThreshold"] || ok.Pool != exp["pool"] || len(ok.Pools) != 2 {
+				t.Errorf("%s: decoded %+v", f.Name, ok)
+			}
+		case "ack":
+			var a protocol.Ack
+			if err := env.Decode(&a); err != nil {
+				t.Fatalf("%s: %v", f.Name, err)
+			}
+			if a.ID != exp["id"] || a.Status != exp["status"] || a.Message != exp["message"] {
+				t.Errorf("%s: decoded %+v", f.Name, a)
+			}
+		}
+	}
+}
+
+func containsBytes(b []byte, s string) bool {
+	return json.Valid(b) && len(b) > 0 && (string(b) != "" && indexOf(string(b), s) >= 0)
+}
+
+func indexOf(h, n string) int {
+	for i := 0; i+len(n) <= len(h); i++ {
+		if h[i:i+len(n)] == n {
+			return i
+		}
+	}
+	return -1
+}

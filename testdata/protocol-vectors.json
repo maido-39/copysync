@@ -1,0 +1,124 @@
+{
+  "e2e": {
+    "passphrase": "secret-pass-한글",
+    "serverId": "srv_vec_0001",
+    "keyHex": "449b7c75dd390d1b35f175b1d3cd08f763b55bd3e1fec8e6cedfdb48b79370d7",
+    "keyId": "542e53ddde8fd99f",
+    "samples": [
+      {
+        "plaintext": "hello 한글 ✓ vectors",
+        "rawB64": "ylyCrjLRnHHu5elwMKgPaPJNKFduYFHCq8BEMoH3yywSaTRtnar9PSBUkYriyA3OQC9oHw=="
+      }
+    ]
+  },
+  "privacy": {
+    "customPatterns": [
+      "^sk-[A-Za-z0-9]{20,}$"
+    ],
+    "cases": [
+      {
+        "text": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        "label": "private key"
+      },
+      {
+        "text": "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP\u0026issuer=Example",
+        "label": "OTP secret"
+      },
+      {
+        "text": "4111 1111 1111 1111",
+        "label": "payment card"
+      },
+      {
+        "text": "Xk9#mP2$vL8@qR4!",
+        "label": "password-like"
+      },
+      {
+        "text": "sk-abcdefghijklmnopqrstuvwxyz1234",
+        "label": "custom pattern"
+      },
+      {
+        "text": "https://example.com/some/path?x=1\u0026y=2",
+        "label": null
+      },
+      {
+        "text": "alice@example.com",
+        "label": null
+      },
+      {
+        "text": "/usr/local/bin/copysync",
+        "label": null
+      },
+      {
+        "text": "The quick brown fox jumps over the lazy dog",
+        "label": null
+      },
+      {
+        "text": "hello",
+        "label": null
+      },
+      {
+        "text": "안녕하세요 오늘 회의는 3시입니다",
+        "label": null
+      },
+      {
+        "text": "",
+        "label": null
+      }
+    ]
+  },
+  "frames": [
+    {
+      "name": "clip-all",
+      "frame": "{\"t\":\"clip\",\"d\":{\"id\":\"c1\",\"originDeviceId\":\"dev_a\",\"seq\":7,\"ts\":\"2026-09-11T12:00:00Z\",\"mime\":[\"text/plain\"],\"inlineText\":\"hi\",\"size\":2,\"sha256\":\"8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4\",\"targets\":\"all\"}}",
+      "type": "clip",
+      "expect": {
+        "id": "c1",
+        "originDeviceId": "dev_a",
+        "seq": 7,
+        "inlineText": "hi",
+        "targetsAll": true
+      }
+    },
+    {
+      "name": "clip-targets-blob",
+      "frame": "{\"t\":\"clip\",\"d\":{\"id\":\"c2\",\"originDeviceId\":\"dev_a\",\"seq\":8,\"ts\":\"2026-09-11T12:00:01Z\",\"mime\":[\"image/png\"],\"blobId\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"name\":\"shot.png\",\"onDemand\":true,\"size\":1234,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"targets\":[\"dev_b\",\"dev_c\"],\"enc\":{\"alg\":\"aes-256-gcm\",\"keyId\":\"00112233aabbccdd\",\"nonce\":\"\"}}}",
+      "type": "clip",
+      "expect": {
+        "id": "c2",
+        "blobId": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "onDemand": true,
+        "targets": [
+          "dev_b",
+          "dev_c"
+        ],
+        "encKeyId": "00112233aabbccdd"
+      }
+    },
+    {
+      "name": "hello-ok",
+      "frame": "{\"t\":\"hello_ok\",\"d\":{\"serverId\":\"srv_vec_0001\",\"serverName\":\"Vec\",\"e2e\":true,\"you\":{\"id\":\"dev_a\",\"name\":\"A\",\"platform\":\"linux\",\"pool\":\"\"},\"roster\":[],\"maxMsg\":65536,\"blobCap\":104857600,\"onDemandThreshold\":5242880,\"pools\":[\"default\",\"work\"],\"pool\":\"default\"}}",
+      "type": "hello_ok",
+      "expect": {
+        "serverId": "srv_vec_0001",
+        "e2e": true,
+        "maxMsg": 65536,
+        "onDemandThreshold": 5242880,
+        "pool": "default",
+        "pools": [
+          "default",
+          "work"
+        ]
+      }
+    },
+    {
+      "name": "ack-rejected",
+      "frame": "{\"t\":\"ack\",\"d\":{\"id\":\"c1\",\"status\":\"rejected\",\"message\":\"e2e_required\"}}",
+      "type": "ack",
+      "expect": {
+        "id": "c1",
+        "status": "rejected",
+        "message": "e2e_required"
+      }
+    }
+  ]
+}
