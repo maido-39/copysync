@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -135,12 +136,14 @@ pub async fn install(cfg: &Config, m: &Manifest, apps: &[(String, PathBuf)]) -> 
             anyhow::bail!("{}: sha256 mismatch (got {got})", a.file);
         }
         let new = sibling(exe, "new");
-        std::fs::write(&new, &bytes)?;
+        // Fails when the install dir is not user-writable (e.g. Program Files):
+        // install per-user (windows/install.cmd) so updates can land.
+        std::fs::write(&new, &bytes).with_context(|| format!("stage {}", new.display()))?;
         staged.push((app.clone(), exe.clone(), new));
     }
     let mut done = Vec::new();
     for (app, exe, new) in staged {
-        swap(&exe, &new)?;
+        swap(&exe, &new).with_context(|| format!("replace {}", exe.display()))?;
         done.push(app);
     }
     Ok(done)

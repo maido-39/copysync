@@ -1076,6 +1076,10 @@ fn client_send(req: &Request) -> Result<()> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     println!("{}", line.trim());
+    // Scripts check the exit code: an error reply (e.g. a failed pair) is a failure.
+    if line.contains(r#""t":"error""#) {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

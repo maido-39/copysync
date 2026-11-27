@@ -56,7 +56,10 @@ cargo build --release --target x86_64-pc-windows-gnu -p copysync-agent -p copysy
 
 ## Install / run
 
-- Put `copysync-agent[.exe]` and `copysync-gui[.exe]` in the same folder.
+- Windows: unzip the release bundle and run `CopySync\install.cmd` (per-user
+  install to `%LOCALAPPDATA%\Programs\CopySync` + Start menu + login autostart;
+  `install.cmd uninstall` removes it). Auto-update needs that writable folder.
+- Otherwise put `copysync-agent[.exe]` and `copysync-gui[.exe]` in the same folder.
 - Launch `copysync-gui` — it auto-spawns the agent. Pair from 설정 → 기기 페어링.
 - Enable 설정 → "부팅 시 자동 시작": registers the **agent** for login start, so
   sync runs at boot even before you open the window.

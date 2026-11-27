@@ -169,6 +169,14 @@ on a `v*` tag (`.github/workflows/desktop.yml`). The whole client (core + GUI)
 also cross-compiles from Linux to `x86_64-pc-windows-gnu` as a portability check
 (`clients/desktop/cross-windows.sh`).
 
+**Installing on Windows.** Unzip `copysync-windows-x86_64-<version>.zip` (made by
+`scripts/release.sh`, see below) and double-click `CopySync\install.cmd`. It installs
+the native agent + GUI per-user into `%LOCALAPPDATA%\Programs\CopySync` (no admin),
+adds a Start menu entry, starts sync at login, and opens the window — pair from
+설정 → 기기 페어링. Re-running it upgrades; `install.cmd uninstall` removes it. The
+per-user folder matters: the app must be able to overwrite its own executables
+for auto-update, so do not put it under Program Files.
+
 **Releases and auto-update.** `scripts/release.sh X.Y.Z --publish ./data` bumps the
 versions, builds Windows (agent, GUI, Tauri) and Linux (agent, GUI) binaries,
 writes a sha256 manifest and publishes it to the server's release channel

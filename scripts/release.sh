@@ -66,12 +66,22 @@ json.dump({"version": v, "notes": "", "assets": assets}, open(os.path.join(out, 
 print(f"{len(assets)} assets")
 PY
 
+# First-install bundle for Windows (not in the manifest: an unpaired PC cannot use
+# the release channel). Unzip, run CopySync\install.cmd; it auto-updates after that.
+python3 - "$OUT/copysync-windows-x86_64-$V.zip" "$W" "$DESK/windows/install.cmd" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
+    for app in ("copysync-agent.exe", "copysync-gui.exe"):
+        z.write(f"{sys.argv[2]}/{app}", f"CopySync/{app}")
+    z.write(sys.argv[3], "CopySync/install.cmd")
+PY
+
 if [ -n "$PUBLISH" ]; then
   echo "=== publish to $PUBLISH/releases ==="
   mkdir -p "$PUBLISH/releases"
-  for f in "$OUT"/copysync-*; do cp "$f" "$PUBLISH/releases/"; done
+  for f in "$OUT"/copysync-*; do case $f in *.zip) ;; *) cp "$f" "$PUBLISH/releases/" ;; esac; done
   # The manifest goes last (atomically), so clients never see it before its files.
   cp "$OUT/latest.json" "$PUBLISH/releases/.latest.json.tmp" && mv "$PUBLISH/releases/.latest.json.tmp" "$PUBLISH/releases/latest.json"
 fi
 if [ "$TAG" = 1 ]; then git -C "$ROOT" tag "v$V"; fi
-echo "done: $OUT"
+echo "done: $OUT  (new Windows PC: unzip copysync-windows-x86_64-$V.zip, run CopySync\\install.cmd)"

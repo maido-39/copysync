@@ -128,6 +128,7 @@ GitHub Actions(위 0번)에서 받은 `.msi` 실행 → 설치. WebView2는 Win1
 | 라우팅 | "전송 대상"에서 특정 기기만 선택 | 선택한 기기에만 전달 |
 | 오프라인 큐 | B기기 끄고 A에서 복사 → B 켜기 | 재접속 시 최근 1시간 내 최신 20개만 조용히(알림 없이) 수신 — 관리자 설정 "오프라인 누적"에서 조절 |
 | 자동 업데이트 | `scripts/release.sh X.Y.Z --publish ./data` | 데스크톱(에이전트+GUI, Tauri)이 6시간 내에 자동 설치·재시작 |
+| Windows 설치/제거 | zip 압축 해제 → `CopySync\install.cmd` / `install.cmd uninstall` | `%LOCALAPPDATA%\Programs\CopySync`에 설치, 시작 메뉴·로그인 자동 시작 등록 / 제거 시 셋 다 삭제 |
 | mDNS 검색 | 같은 LAN에서 "검색"/`copyctl discover` | 서버가 목록에 뜸 |
 | E2E | 모든 기기 같은 암호문, 다른 기기엔 다른 암호문 | 같은 암호문끼리만 복호화; 서버 admin은 내용 못 봄 |
 

@@ -301,6 +301,10 @@ fn build_autolaunch() -> Result<auto_launch::AutoLaunch> {
         .to_str()
         .context("agent path is not valid UTF-8")?
         .to_string();
+    // The Run value is executed as a command line: quote the path so a profile
+    // dir with spaces (C:\Users\Jane Doe\...) still launches. Same string as
+    // windows/install.cmd writes.
+    let path = if cfg!(windows) { format!("\"{path}\"") } else { path };
     AutoLaunchBuilder::new()
         .set_app_name("CopySync")
         .set_app_path(&path)

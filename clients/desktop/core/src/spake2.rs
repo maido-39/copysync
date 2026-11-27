@@ -233,6 +233,15 @@ mod tests {
         kb.verify(Role::B, &ka.conf_a).unwrap();
     }
 
+    /// Same password scalar as the Go server's `spake2.W` (cross-language vector).
+    #[test]
+    fn password_scalar_matches_go() {
+        assert_eq!(
+            hex::encode(w("12345678", "srv_test", "321").to_bytes()),
+            "7099086cece4351a62fbfc5c103222ccbd93cc0ce1a907313958223401807d18"
+        );
+    }
+
     #[test]
     fn wrong_password_fails_and_bad_points_rejected() {
         let good = w("12345678", "srv", "042");
