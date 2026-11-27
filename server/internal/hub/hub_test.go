@@ -523,6 +523,37 @@ func TestBlobACLFollowsRouting(t *testing.T) {
 	waitFor(t, func() bool { return len(hs.st.acl(id)) == 4 }, "merged ACL persisted")
 }
 
+// Sending the same blob again to other targets adds recipients (it used to
+// replace them, so a still-queued earlier recipient got 404), and a holder that
+// reconnected is re-adopted from the persisted origin for on-demand pulls.
+func TestBlobACLUnionAndOnDemandAfterReconnect(t *testing.T) {
+	hs := newHarness(t)
+	a, b, c := hs.device("A", ""), hs.device("B", ""), hs.device("C", "")
+	ca := hs.connect(a, 8)
+	const id = model.BlobID("sha256:abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd")
+	send := func(clip string, to model.DeviceID) {
+		hs.h.Route(model.ClipEvent{ID: clip, OriginDevice: a.ID, Mime: []string{"application/pdf"}, BlobID: id, Name: "r.pdf",
+			OnDemand: true, Size: 10, Sha256: "h", Targets: model.Targets{Devices: []model.DeviceID{to}}})
+	}
+	send("c1", b.ID)
+	send("c2", c.ID)
+	if !hs.h.AuthorizedForBlob(id, b.ID, hub.BlobFetch) || !hs.h.AuthorizedForBlob(id, c.ID, hub.BlobFetch) {
+		t.Fatal("both recipients must stay authorized")
+	}
+	// A reconnects: its live on-demand entry is pruned on unregister.
+	hs.h.Unregister(ca)
+	if hs.h.RequestBlob(id) {
+		t.Fatal("no live holder expected right after unregister")
+	}
+	ca2 := hs.connect(a, 8)
+	if !hs.h.RequestBlobFrom(id, a.ID) {
+		t.Fatal("persisted origin back online must be asked for the blob")
+	}
+	if env := hs.recv(ca2, protocol.TypeBlobReq); env.T != protocol.TypeBlobReq {
+		t.Fatalf("holder got %s, want blob_request", env.T)
+	}
+}
+
 func TestSetPoolValidationAndRoster(t *testing.T) {
 	hs := newHarness(t)
 	a, b := hs.device("A", ""), hs.device("B", "")

@@ -423,6 +423,8 @@ struct Actor {
     /// member is added to ONE clipboard file list instead of each file
     /// replacing the previous one.
     inbound_groups: HashMap<String, InboundGroup>,
+    /// The pool shown before the last set_pool, restored if the server rejects it.
+    pool_before_set: Option<String>,
 }
 
 /// One inbound multi-file copy: the clipboard entries so far (top-level files
@@ -796,8 +798,16 @@ impl GuardedReader {
                     if tx.is_closed() {
                         return;
                     }
-                    poll_once(&tx, &emit, &mut st);
-                    retry_uncommitted(&tx, &emit, &mut st);
+                    // A panic here used to kill this thread for good: kick() then
+                    // silently did nothing and local capture stopped until restart.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        poll_once(&tx, &emit, &mut st);
+                        retry_uncommitted(&tx, &emit, &mut st);
+                    }));
+                    if r.is_err() {
+                        debug_log("clipboard", "clipboard read PANICKED — reader kept alive, state reset");
+                        st = ClipState::new();
+                    }
                     if done_tx.send(()).is_err() {
                         return;
                     }
@@ -1190,6 +1200,7 @@ pub async fn run(
         pending_uploads: Vec::new(),
         pending_acks: VecDeque::new(),
         inbound_groups: HashMap::new(),
+        pool_before_set: None,
     };
     let mut attempt: u32 = 0;
     // Commands that arrived while disconnected (coalesced) and are replayed at
@@ -1419,7 +1430,11 @@ pub async fn run(
                             }
                             Some(Cmd::SetPool(name)) => {
                                 if ws::send(&mut sock, protocol::T_SET_POOL, &protocol::SetPool { pool: name.clone() }).await.is_err() { break 'inner "풀 설정 전송 실패".to_string(); }
-                                let snap = { let mut s = status.lock().unwrap_or_else(|e| e.into_inner()); s.pool = name; s.clone() };
+                                let snap = {
+                                    let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+                                    a.pool_before_set = Some(std::mem::replace(&mut s.pool, name));
+                                    s.clone()
+                                };
                                 a.emit().status(&snap);
                             }
                         },
@@ -1459,15 +1474,20 @@ pub async fn run(
                                             // start-time snapshot and the host may have changed
                                             // other fields since (settings toggles, passphrase).
                                             // Saving the snapshot whole would silently revert them.
+                                            // Adopt the new token ONLY once it is on disk: using it
+                                            // unsaved lets the server retire the old one, and the next
+                                            // start (old token from disk) is locked out. Unsaved, the
+                                            // server simply re-issues on the next connect.
                                             match Config::update(&cfg_path, &a.cfg, |c| c.token = tr.token.clone()) {
-                                                Ok(_) => a.emit().error("토큰 회전 — 새 인증 토큰 저장됨".to_string()),
+                                                Ok(_) => {
+                                                    a.emit().error("토큰 회전 — 새 인증 토큰 저장됨".to_string());
+                                                    a.cfg.token = tr.token;
+                                                }
                                                 Err(e) => {
-                                                    dlog!("ws", "token_rotate: config save FAILED: {e:#}");
-                                                    a.emit().error(format!("토큰 회전 저장 실패: {e}"));
+                                                    dlog!("ws", "token_rotate: config save FAILED (keeping the old token): {e:#}");
+                                                    a.emit().error(format!("토큰 회전 저장 실패 — 기존 토큰 유지: {e}"));
                                                 }
                                             }
-                                            // This run reconnects with the new token regardless.
-                                            a.cfg.token = tr.token;
                                         }
                                     }
                                 } else {
@@ -1926,8 +1946,12 @@ fn send_file_clip(&mut self, path: &str, name: &str, group: &str) {
     let group = group.to_string();
     let mime = mime_of(path);
     let kind = if mime.starts_with("image/") { "image" } else { "file" };
-    if blob_cap > 0 && size > blob_cap {
-        dlog!("send", "file {name} ({size}B) exceeds server blob cap ({blob_cap}B) — not sent");
+    // The server stores the CIPHERTEXT: 12-byte header/nonce + a 16-byte tag per
+    // 1 MiB chunk on top of the plaintext. Compare that, or a file just under the
+    // cap is advertised and its PUT is then refused (recipient times out).
+    let wire = if self.key.is_some() { size + 12 + 16 * (size / (1 << 20) + 1) } else { size };
+    if blob_cap > 0 && wire > blob_cap {
+        dlog!("send", "file {name} ({size}B, {wire}B on the wire) exceeds server blob cap ({blob_cap}B) — not sent");
         emit.notify("CopySync", &format!("'{name}'이(가) 서버 허용 크기({}MB)를 초과하여 보내지 않았습니다 ({}MB)", blob_cap >> 20, size >> 20));
         return;
     }
@@ -2359,16 +2383,17 @@ fn handle_frame(&mut self, t: String, d: serde_json::Value) {
                     let id = br.id.clone();
                     tokio::spawn(async move {
                         let _permit = UPLOAD_SEM.acquire().await;
-                        let bytes = match src {
-                            Ok(b) => b,
-                            Err(p) => match tokio::task::spawn_blocking(move || std::fs::read(&p)).await {
-                                Ok(Ok(b)) => b,
-                                Ok(Err(e)) => { dlog!("blob", "blob_request read FAILED id={id}: {e}"); let _ = tx.send(BlobResult::Serve { id, ok: false }); return; }
-                                Err(e) => { dlog!("blob", "blob_request read task FAILED id={id}: {e}"); let _ = tx.send(BlobResult::Serve { id, ok: false }); return; }
-                            },
+                        // File holds are STREAMED under the advertised id (on-demand is the
+                        // large-file path: reading a 2 GB hold into RAM per request, ×3
+                        // concurrent, is how it ran out of memory). A plaintext file edited
+                        // since it was advertised no longer hashes to the id, so the server
+                        // rejects it instead of storing it under the wrong address.
+                        let put = match src {
+                            Ok(b) => blob::put_blob(&client, &base, &token, b).await.map(|_| ()),
+                            Err(p) => blob::put_blob_file(&client, &base, &token, &p, &id).await,
                         };
-                        let ok = match blob::put_blob(&client, &base, &token, bytes).await {
-                            Ok(b) => { dlog!("blob", "blob_request upload OK id={id} blob_id={b}"); true }
+                        let ok = match put {
+                            Ok(()) => { dlog!("blob", "blob_request upload OK id={id}"); true }
                             Err(e) => { let class = classify_blob_err(&e); dlog!("blob", "blob_request upload FAILED ({class}) id={id}: {e}"); false }
                         };
                         let _ = tx.send(BlobResult::Serve { id, ok });
@@ -2395,6 +2420,24 @@ fn handle_frame(&mut self, t: String, d: serde_json::Value) {
         protocol::T_PRESENCE => {
             if let Ok(p) = serde_json::from_value::<Presence>(d) {
                 apply_presence(emit, &self.state.roster, p);
+            }
+        }
+        protocol::T_ERROR => {
+            // Non-fatal server errors were dropped: a rejected pool name left the
+            // UI showing a pool the server never applied.
+            if let Ok(e) = serde_json::from_value::<protocol::HelloErr>(d) {
+                dlog!("ws", "server error: {} {}", e.code, e.message);
+                if e.code == "bad_pool" {
+                    if let Some(prev) = self.pool_before_set.take() {
+                        let snap = {
+                            let mut s = self.state.status.lock().unwrap_or_else(|e| e.into_inner());
+                            s.pool = prev;
+                            s.clone()
+                        };
+                        emit.status(&snap);
+                    }
+                }
+                emit.error(format!("서버 오류: {} ({})", e.message, e.code));
             }
         }
         _ => {}
@@ -2573,19 +2616,25 @@ fn apply_blob(&mut self, ev: ClipEvent, prep: Prepared) {
             .and_then(|s| s.to_str())
             .map(|s| s.to_string())
             .unwrap_or_default();
-        let len: usize = match body {
-            Body::Mem(plain) => {
-                let _ = std::fs::write(&path, &plain);
-                plain.len()
-            }
+        let written: std::io::Result<usize> = match body {
+            Body::Mem(plain) => std::fs::write(&path, &plain).map(|_| plain.len()),
             Body::File(src, n) => {
                 // Already decrypted on disk: move it into place (copy+remove if the
                 // data dir and Downloads are on different filesystems).
-                if std::fs::rename(&src, &path).is_err() {
-                    let _ = std::fs::copy(&src, &path);
-                    let _ = std::fs::remove_file(&src);
-                }
-                n as usize
+                let r = std::fs::rename(&src, &path).or_else(|_| std::fs::copy(&src, &path).map(|_| ()));
+                let _ = std::fs::remove_file(&src);
+                r.map(|_| n as usize)
+            }
+        };
+        // A failed write (disk full, unwritable Downloads) must not put a missing
+        // or partial file on the clipboard and report the file as received.
+        let len = match written {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                dlog!("recv", "saving received file FAILED path={}: {e}", path.to_string_lossy());
+                emit.error(format!("받은 파일을 저장하지 못했습니다 ({}): {e}", path.to_string_lossy()));
+                return;
             }
         };
         // Replayed offline backlog (server-marked): apply, but don't raise one
@@ -2732,7 +2781,7 @@ fn handle_incoming_text(&mut self, ev: ClipEvent) {
         schedule_clear_text(text.clone(), auto_clear);
     }
     let row = add_history(hist, &ev.ts, "text", &ev.origin_device, "in", &text, "text/plain", text.len() as i64, "", "");
-    if privacy::classify(&text, &[]).is_some() {
+    if privacy::classify(&text, &self.cfg.custom_regexes()).is_some() {
         // Received password-like clip: purge from local history after the TTL.
         schedule_purge(hist.clone(), row, self.cfg.sensitive_ttl_secs);
     }

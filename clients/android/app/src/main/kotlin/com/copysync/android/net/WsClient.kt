@@ -18,7 +18,11 @@ class WsClient(private val client: OkHttpClient) {
     }
 
     private var ws: WebSocket? = null
-    val incoming = MutableSharedFlow<Envelope>(extraBufferCapacity = 128)
+    // Unbounded: frames arriving while the collector is busy (Argon2 key
+    // derivation on hello_ok, a synchronous blob upload) were DROPPED past 128 —
+    // and the server had already acked them, so they were lost for good. Volume
+    // is bounded server-side (send buffer + offline queue cap).
+    val incoming = MutableSharedFlow<Envelope>(extraBufferCapacity = Int.MAX_VALUE)
     val connected = MutableStateFlow(false)
 
     fun connect(wsUrl: String, listener: Listener) {

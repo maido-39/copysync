@@ -64,6 +64,13 @@ func (c *Client) Close(reason string) {
 	})
 }
 
+// Stop marks the client done after a normal disconnect (not an eviction), so
+// goroutines parked on Done() — e.g. feedQueue blocked on a full Send buffer
+// that nobody drains any more — exit instead of leaking.
+func (c *Client) Stop() {
+	c.closeOnce.Do(func() { close(c.done) })
+}
+
 // Enqueue tries to queue a frame for sending, returning false if the buffer is
 // full (the caller then treats the client as too slow).
 func (c *Client) Enqueue(b []byte) bool { return c.EnqueueFrame(Frame{B: b}) }

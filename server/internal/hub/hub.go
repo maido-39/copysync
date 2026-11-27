@@ -71,8 +71,9 @@ type rosterReq struct {
 }
 
 type blobReqMsg struct {
-	id    model.BlobID
-	reply chan bool
+	id     model.BlobID
+	origin model.DeviceID // fallback holder (persisted) when the live entry is gone
+	reply  chan bool
 }
 
 type blobAuthReq struct {
@@ -306,6 +307,13 @@ func (h *Hub) Run(ctx context.Context) {
 		case r := <-h.roster:
 			r.reply <- h.snapshot()
 		case r := <-h.blobReq:
+			if _, ok := h.onDemand[r.id]; !ok && r.origin != "" {
+				// The holder reconnected since it advertised (unregister prunes its
+				// on-demand entries, but clients keep their holds): re-adopt it.
+				if _, online := h.clients[r.origin]; online {
+					h.onDemand[r.id] = r.origin
+				}
+			}
 			r.reply <- h.handleBlobRequest(r.id)
 		case m := <-h.supplied:
 			h.noteSupplied(m.id, m.dev)
@@ -346,8 +354,12 @@ func (h *Hub) Snapshot() []protocol.DeviceInfo {
 
 // RequestBlob asks the origin holder of an on-demand blob to upload it now.
 // Returns false if the blob's origin is unknown or currently offline.
-func (h *Hub) RequestBlob(id model.BlobID) bool {
+func (h *Hub) RequestBlob(id model.BlobID) bool { return h.RequestBlobFrom(id, "") }
+
+// RequestBlobFrom is RequestBlob with a fallback holder (the blob record's
+// persisted origin) used when the live on-demand entry was pruned.
+func (h *Hub) RequestBlobFrom(id model.BlobID, origin model.DeviceID) bool {
 	reply := make(chan bool, 1)
-	h.blobReq <- blobReqMsg{id: id, reply: reply}
+	h.blobReq <- blobReqMsg{id: id, origin: origin, reply: reply}
 	return <-reply
 }

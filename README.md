@@ -169,6 +169,12 @@ on a `v*` tag (`.github/workflows/desktop.yml`). The whole client (core + GUI)
 also cross-compiles from Linux to `x86_64-pc-windows-gnu` as a portability check
 (`clients/desktop/cross-windows.sh`).
 
+**Releases and auto-update.** `scripts/release.sh X.Y.Z --publish ./data` bumps the
+versions, builds Windows (agent, GUI, Tauri) and Linux (agent, GUI) binaries,
+writes a sha256 manifest and publishes it to the server's release channel
+(`<data>/releases/`, served only to paired devices). Every paired desktop client
+checks every 6 h, verifies the hashes, replaces its executables and restarts.
+
 The core is interop-tested headlessly against the live server and `copyctl` — E2E
 text both directions, byte-identical encrypted file transfer, and a zero-knowledge
 server that stores only ciphertext (`clients/desktop/verify_interop.sh`). See

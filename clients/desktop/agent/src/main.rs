@@ -649,34 +649,22 @@ async fn handle_request(engine: &Arc<Engine>, req: Request) -> Outbound {
 
         Request::SetPrivacyFilter { on } => {
             engine.state.exclude_sensitive.store(on, Ordering::Relaxed);
-            if let Ok(mut cfg) = Config::load(&engine.state.cfg_path) {
-                cfg.exclude_sensitive = on;
-                let _ = cfg.save(&engine.state.cfg_path);
-            }
+            let _ = Config::modify(&engine.state.cfg_path, |c| { c.exclude_sensitive = on; });
             Outbound::Reply(Response::Ok)
         }
         Request::SetAutoClear { secs } => {
             engine.state.auto_clear_secs.store(secs, Ordering::Relaxed);
-            if let Ok(mut cfg) = Config::load(&engine.state.cfg_path) {
-                cfg.auto_clear_secs = secs;
-                let _ = cfg.save(&engine.state.cfg_path);
-            }
+            let _ = Config::modify(&engine.state.cfg_path, |c| { c.auto_clear_secs = secs; });
             Outbound::Reply(Response::Ok)
         }
         Request::SetMarkSensitive { on } => {
             engine.state.mark_sensitive.store(on, Ordering::Relaxed);
-            if let Ok(mut cfg) = Config::load(&engine.state.cfg_path) {
-                cfg.mark_received_sensitive = on;
-                let _ = cfg.save(&engine.state.cfg_path);
-            }
+            let _ = Config::modify(&engine.state.cfg_path, |c| { c.mark_received_sensitive = on; });
             Outbound::Reply(Response::Ok)
         }
         Request::SetTelemetry { on } => {
             engine.state.telemetry.store(on, Ordering::Relaxed);
-            if let Ok(mut cfg) = Config::load(&engine.state.cfg_path) {
-                cfg.telemetry = on;
-                let _ = cfg.save(&engine.state.cfg_path);
-            }
+            let _ = Config::modify(&engine.state.cfg_path, |c| { c.telemetry = on; });
             tlog("info", format!("telemetry {}", if on { "enabled" } else { "disabled" }));
             Outbound::Reply(Response::Ok)
         }

@@ -21,6 +21,7 @@ import kotlin.concurrent.thread
 class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) { finish(); return } // recreated (rotation): already sending
         if (!Settings(this).isPaired) {
             Toast.makeText(this, "CopySync: pair the device first", Toast.LENGTH_LONG).show()
             finish()

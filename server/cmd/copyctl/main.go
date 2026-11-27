@@ -341,12 +341,16 @@ func cmdWatch(args []string) error {
 			}
 		case protocol.TypeTokenRotate:
 			var tr protocol.TokenRotate
+			// Adopt the new token only once it is on disk: using it unsaved lets the
+			// server retire the old one, and the next start (old token from disk)
+			// is locked out. Unsaved, the server re-issues on the next connect.
 			if env.Decode(&tr) == nil && tr.Token != "" {
-				cfg.Token = tr.Token
-				cl.cfg.Token = tr.Token
-				if err := saveConfig(*cfgPath, cfg); err != nil {
-					fmt.Printf("! token rotated but save failed: %v\n", err)
+				next := cfg
+				next.Token = tr.Token
+				if err := saveConfig(*cfgPath, next); err != nil {
+					fmt.Printf("! token rotated but save failed (keeping the old one): %v\n", err)
 				} else {
+					cfg, cl.cfg.Token = next, tr.Token
 					fmt.Println("· bearer token rotated + saved")
 				}
 			}
@@ -411,10 +415,12 @@ func cmdRun(args []string) error {
 				// completes).
 				var tr protocol.TokenRotate
 				if env.Decode(&tr) == nil && tr.Token != "" {
-					cfg.Token = tr.Token
-					cl.cfg.Token = tr.Token
-					if err := saveConfig(*cfgPath, cfg); err != nil {
-						fmt.Fprintf(os.Stderr, "! token rotated but save failed: %v\n", err)
+					next := cfg
+					next.Token = tr.Token
+					if err := saveConfig(*cfgPath, next); err != nil {
+						fmt.Fprintf(os.Stderr, "! token rotated but save failed (keeping the old one): %v\n", err)
+					} else {
+						cfg, cl.cfg.Token = next, tr.Token
 					}
 				}
 			case protocol.TypeClip:
@@ -574,7 +580,11 @@ func (c *Client) handleIncoming(ev model.ClipEvent, saveDir string) string {
 			text = pt
 		}
 		c.hist.append("in", string(ev.OriginDevice), text, "")
-		return fmt.Sprintf("[%s] text: %s", ev.OriginDevice, text)
+		q := ""
+		if ev.Queued {
+			q = " (queued)"
+		}
+		return fmt.Sprintf("[%s] text: %s%s", ev.OriginDevice, text, q)
 	}
 	if ev.BlobID != "" {
 		data, err := c.getBlob(ev.BlobID)
@@ -584,10 +594,12 @@ func (c *Client) handleIncoming(ev model.ClipEvent, saveDir string) string {
 		sum := sha256.Sum256(data)
 		gotHex := hex.EncodeToString(sum[:])
 		wantHex := strings.TrimPrefix(string(ev.BlobID), "sha256:")
-		integrity := "ok"
 		if gotHex != wantHex {
-			integrity = "HASH MISMATCH"
+			// Never save bytes that are not what was advertised (and never build a
+			// path from the server's id alone).
+			return fmt.Sprintf("[%s] blob %s HASH MISMATCH (got %s) — not saved", ev.OriginDevice, ev.BlobID, gotHex)
 		}
+		integrity := "ok"
 		dec := ""
 		if ev.Enc != nil {
 			pt, ok := c.decryptBytes(ev, data)
@@ -598,10 +610,20 @@ func (c *Client) handleIncoming(ev model.ClipEvent, saveDir string) string {
 			dec = " (decrypted)"
 		}
 		_ = os.MkdirAll(saveDir, 0o755)
-		path := filepath.Join(saveDir, wantHex+".blob")
+		path := filepath.Join(saveDir, gotHex+".blob") // our own hash: 64 hex chars, path-safe
 		_ = os.WriteFile(path, data, 0o644)
 		c.hist.append("in", string(ev.OriginDevice), "(blob) "+path, string(ev.BlobID))
-		return fmt.Sprintf("[%s] blob %d bytes → %s (%s)%s", ev.OriginDevice, len(data), path, integrity, dec)
+		extra := ""
+		if ev.Group != "" {
+			extra += " group=" + ev.Group
+		}
+		if ev.Name != "" {
+			extra += " name=" + ev.Name
+		}
+		if ev.Queued {
+			extra += " queued"
+		}
+		return fmt.Sprintf("[%s] blob %d bytes → %s (%s)%s%s", ev.OriginDevice, len(data), path, integrity, dec, extra)
 	}
 	return fmt.Sprintf("[%s] (empty clip)", ev.OriginDevice)
 }

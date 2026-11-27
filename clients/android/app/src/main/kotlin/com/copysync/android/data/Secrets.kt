@@ -21,7 +21,9 @@ class Secrets(context: Context) {
 
     var token: String?
         get() = prefs.getString("token", null)
-        set(v) = prefs.edit().putString("token", v).apply()
+        // commit(): the new token must be on disk before it is used (the server
+        // retires the old one on first use; a lost async write = locked out).
+        set(v) { prefs.edit().putString("token", v).commit() }
 
     /** Optional E2E passphrase (empty/null = E2E off). */
     var e2ePass: String?
@@ -34,5 +36,7 @@ class Secrets(context: Context) {
         get() = prefs.getString("historyKey", null)
         set(v) = prefs.edit().putString("historyKey", v).apply()
 
-    fun clear() = prefs.edit().clear().apply()
+    /** Forget the pairing secrets. The history key is KEPT: the history rows
+     *  stay in the DB, and without their key they would all decrypt to "". */
+    fun clear() = prefs.edit().remove("token").remove("e2ePass").apply()
 }

@@ -69,7 +69,9 @@ fun pinnedClient(
     }
     if (!readTimeout.isZero) {
         // On-demand GETs long-poll while the server pulls from the origin device.
-        b.readTimeout(readTimeout).callTimeout(readTimeout.plusSeconds(15))
+        // Per-read only: a whole-call deadline made every large download on slow
+        // Wi-Fi fail mid-body; a stalled socket is still caught by the read timeout.
+        b.readTimeout(readTimeout)
     }
     return b.build()
 }

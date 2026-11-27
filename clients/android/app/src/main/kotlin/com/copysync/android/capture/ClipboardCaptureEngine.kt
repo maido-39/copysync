@@ -74,6 +74,9 @@ class ClipboardCaptureEngine(
 
     /** The held on-demand source file for a blob id, if we still have it. */
     fun heldFile(blobId: String): File? {
+        // The id comes from the server: only a well-formed content address may
+        // become a file name (no "sha256:../../shared_prefs/…").
+        if (!Regex("^sha256:[0-9a-f]{64}$").matches(blobId)) return null
         val f = File(srcDir, blobId.removePrefix("sha256:"))
         return if (f.exists()) f else null
     }
@@ -135,9 +138,21 @@ class ClipboardCaptureEngine(
     }
 
     fun readClip(): List<Captured> {
-        clipboard.primaryClip?.let { clipToCaptured(it) }?.takeIf { it.isNotEmpty() }?.let { return it }
+        // Read directly ONLY while our UI is in front. From the background a direct
+        // read is denied AND logged ("Denying clipboard access to <pkg>") — which the
+        // LogcatWatcher took for a new copy, re-read, got denied again… a
+        // self-sustaining loop (~4 overlay pops/s, forever). In the background go
+        // straight to the transient-focus overlay, which is never denied.
+        if (uiVisible) {
+            clipboard.primaryClip?.let { clipToCaptured(it) }?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
         val clip = overlay.readWithFocus() ?: return emptyList()
         return clipToCaptured(clip)
+    }
+
+    companion object {
+        /** Our activity is resumed (set by MainActivity): direct clipboard reads are allowed. */
+        @Volatile @JvmStatic var uiVisible = false
     }
 
     private fun clipToCaptured(clip: ClipData): List<Captured> {

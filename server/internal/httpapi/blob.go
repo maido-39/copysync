@@ -69,7 +69,11 @@ func (s *Server) pullOnDemand(ctx context.Context, id string) (io.ReadSeekCloser
 	}
 	ch := s.blobWaiters.add(id)
 	defer s.blobWaiters.remove(id, ch)
-	if !s.hub.RequestBlob(model.BlobID(id)) {
+	var origin model.DeviceID
+	if e, found, err := s.store.GetBlobEntry(model.BlobID(id)); err == nil && found {
+		origin = e.Origin
+	}
+	if !s.hub.RequestBlobFrom(model.BlobID(id), origin) {
 		return nil, errNoOrigin
 	}
 	// It may have arrived between the failed Open and registering the waiter.

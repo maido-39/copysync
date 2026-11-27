@@ -139,6 +139,16 @@ func (h *Hub) feedQueue(c *Client, after uint64) {
 			return
 		}
 		for _, qf := range frames {
+			// Leave half the send buffer for live traffic (clips, acks, presence,
+			// blob_request, token_rotate): a backlog replay that kept it full made
+			// handleRoute's non-blocking enqueue fail and EVICT a healthy client.
+			for len(c.Send) > cap(c.Send)/2 {
+				select {
+				case <-c.Done():
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
 			select {
 			case c.Send <- qf.frame:
 			case <-c.Done():

@@ -82,6 +82,8 @@ warn the user up front rather than letting copies silently go nowhere.
 | `sha256` | string | hash of the payload (plaintext if E2E off, ciphertext if on) |
 | `targets` | `"all"` \| string[] | recipients: all paired devices, or explicit ids |
 | `enc` | object? | present ⇒ payload is E2E ciphertext `{alg,keyId}`; nonce is prepended to the ciphertext and `sha256`/`blobId` are over the ciphertext |
+| `group` | string? | ties the clips of ONE copy together (several files, a folder): a receiver puts every member of a group on its clipboard at once (Windows CF_HDROP list, Android multi-item clip) instead of each replacing the last. Members of a copied folder carry a relative `name` (`Folder/sub/a.txt`); receivers sanitise every component and recreate the tree |
+| `queued` | bool? | **server-set** on clips replayed from the offline queue; receivers apply them without one notification per clip. Ignored (cleared) on ingest |
 
 The server relays a `clip` to its targets (excluding the origin) and **queues**
 it for any offline targets.
@@ -137,7 +139,14 @@ idempotently by `(originDeviceId, seq, sha256)`.
 ## Offline queue ("clipboard queuing")
 
 If a target device is offline, the server stores the `clip` in a **bounded
-per-device FIFO queue** (default depth 200, TTL 72h). On the device's next
+per-device FIFO queue** with a **count threshold** (`queueDepthPerDevice`,
+default 20 — only the newest are kept) and an **age threshold**
+(`queueItemTtlSeconds`, default 3600 — enforced at delivery, not only by the
+periodic purge), so a device back after a long absence gets the last hour's
+newest few clips, not days of backlog. Servers whose stored settings still hold
+the old defaults (200 / 72 h) are migrated automatically. Replayed items are
+marked `queued: true`. Clients apply the same idea to what THEY copied while
+offline (desktop: newest per kind, ≤ 1 h; Android: ≤ 20, ≤ 1 h). On the device's next
 `hello`, the server replays the queued clips in order — the first batch before
 any live clip, the rest paged in behind it — and removes each item from the
 store **only after its frame has been written to the device's socket**. A
@@ -146,6 +155,24 @@ replayed on the next connect. A clip routed to the device in the window between
 the replay and its registration is picked up by the same mechanism instead of
 waiting for yet another reconnect. Oldest items are trimmed when the depth cap
 is exceeded. (Delivery is at-least-once; receivers deduplicate by content hash.)
+
+## Release channel (desktop self-update)
+
+`GET /releases/{name}` serves `<data>/releases/` to **paired devices only**
+(device bearer token, pinned TLS). `latest.json`:
+
+```json
+{"version": "0.2.0", "notes": "", "assets": [
+  {"platform": "windows-x86_64", "app": "copysync-agent", "file": "copysync-agent-0.2.0-windows-x86_64.exe",
+   "sha256": "<hex>", "size": 123}]}
+```
+
+`platform` is `<os>-<arch>` (Rust `std::env::consts`). Desktop hosts check at
+start + every 6 h; when `version` is newer than theirs they download their own
+executables (the native agent also its sibling GUI), verify size + sha256,
+swap them in place (a running Windows exe is renamed to `.old`) and relaunch.
+`scripts/release.sh VERSION --publish <data>` produces and publishes a release
+(manifest written last). Disable on a client with `COPYSYNC_NO_AUTO_UPDATE=1`.
 
 ## Blob channel (server Pass B)
 

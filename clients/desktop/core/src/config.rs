@@ -120,12 +120,18 @@ impl Config {
     /// died mid-write (e.g. during a token rotation), which loses the whole
     /// pairing rather than just the field being changed.
     pub fn save(&self, path: impl AsRef<Path>) -> anyhow::Result<()> {
+        let _g = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_unlocked(path.as_ref())
+    }
+
+    fn save_unlocked(&self, path: &Path) -> anyhow::Result<()> {
         use std::io::Write as _;
-        let path = path.as_ref();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        // Unique temp name: two writers sharing one tmp file could interleave
+        // into torn JSON and lose the whole pairing.
+        let tmp = path.with_extension(format!("json.{}.tmp", crate::protocol::new_id()));
         {
             let mut f = std::fs::File::create(&tmp)?;
             #[cfg(unix)]
@@ -150,12 +156,27 @@ impl Config {
         fallback: &Config,
         f: impl FnOnce(&mut Config),
     ) -> anyhow::Result<Config> {
+        let _g = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::load(&path).unwrap_or_else(|_| fallback.clone());
         f(&mut cfg);
-        cfg.save(&path)?;
+        cfg.save_unlocked(path.as_ref())?;
         Ok(cfg)
     }
+
+    /// Locked read-modify-write of an EXISTING config file (settings toggles).
+    /// A separate load…save let a concurrent token rotation be overwritten by
+    /// the stale copy — the device then failed auth after its next restart.
+    pub fn modify(path: impl AsRef<Path>, f: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
+        let _g = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = Config::load(&path)?;
+        f(&mut cfg);
+        cfg.save_unlocked(path.as_ref())
+    }
 }
+
+/// Serialises every config write in this process (engine token rotation, UI
+/// settings toggles, pairing).
+static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {

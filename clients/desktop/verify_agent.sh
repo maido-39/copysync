@@ -134,6 +134,28 @@ fi
 "$AGENT" history | grep -q 'downloads/big2.bin' && pass "history row for the received file" || fail "history lacks big2.bin"
 
 echo
+echo "=== C3: folder copy between two agents (group + relative paths → same tree) ==="
+# A second agent with its own dirs, running from a COPY of the binary (G swaps it).
+A2=$W/a2; mkdir -p "$A2/cfg" "$A2/data" "$A2/rt" "$A2/bin"; chmod 700 "$A2/rt"
+cp "$AGENT" "$A2/bin/copysync-agent"; echo "GUI-old" > "$A2/bin/copysync-gui"
+a2(){ env XDG_CONFIG_HOME=$A2/cfg XDG_DATA_HOME=$A2/data XDG_RUNTIME_DIR=$A2/rt COPYSYNC_UPDATE_INTERVAL_SECS=4 "$@"; }
+a2 "$A2/bin/copysync-agent" serve >"$A2/serve.out" 2>&1 &
+A2PID=$!; PIDS+=("$A2PID"); napp 2
+a2 "$A2/bin/copysync-agent" pair --server "$BASE" --otp "$(mint_otp)" --name rustagent2 --e2e "$PASS" >"$A2/pair.out" 2>&1 || { fail "agent2 pair"; cat "$A2/pair.out"; }
+napp 4
+mkdir -p "$W/Proj/src/deep"; echo alpha > "$W/Proj/a.txt"; echo beta > "$W/Proj/src/b.rs"; head -c 300000 /dev/urandom > "$W/Proj/src/deep/c.bin"
+"$AGENT" send-file "$W/Proj" >/dev/null 2>&1 || fail "agent send-file <folder> rejected"
+napp 8
+D2=$A2/data/copysync/downloads/Proj
+if [ -d "$D2" ] && diff -r "$W/Proj" "$D2" >/dev/null; then
+  pass "folder arrived as the same tree (a.txt, src/b.rs, src/deep/c.bin)"
+else
+  fail "folder tree differs"; ls -R "$A2/data/copysync/downloads" 2>/dev/null | head -20 | sed 's/^/    /'
+  grep -E "recv|group" "$A2/cfg/copysync/logs/engine.log" 2>/dev/null | tail -8 | sed 's/^/    /'
+fi
+grep -q "file group to clipboard" "$A2/cfg/copysync/logs/engine.log" && pass "receiver applied the files as ONE clipboard group" || fail "no grouped clipboard apply logged"
+
+echo
 echo "=== D: reconnect after server restart ==="
 kill -TERM "$SPID"; wait "$SPID" 2>/dev/null; napp 3
 "$AGENT" status | grep -q '"connected":false' && pass "status shows disconnected while server down" || fail "status still connected with server down"
@@ -148,6 +170,50 @@ napp 6
 ENG="$XDG_CONFIG_HOME/copysync/logs/engine.log"
 grep -q "unauthorized" "$ENG" && pass "engine saw unauthorized" || fail "no unauthorized in engine.log"
 grep -q "waiting 300000ms" "$ENG" && pass "backoff is 300s after unauthorized" || { fail "no 300s backoff"; grep "backoff" "$ENG" | tail -3; }
+
+echo
+echo "=== G: auto-update from the server's release channel (agent2, binary copy) ==="
+REL=$W/data/releases; mkdir -p "$REL"
+cp "$AGENT" "$REL/copysync-agent-9.9.9-linux-x86_64"; printf 'release-marker-9.9.9' >> "$REL/copysync-agent-9.9.9-linux-x86_64"
+echo "GUI-v9" > "$REL/copysync-gui-9.9.9-linux-x86_64"
+python3 - "$REL" <<'PY'
+import hashlib, json, os, sys
+d = sys.argv[1]
+assets = []
+for app in ("copysync-agent", "copysync-gui"):
+    f = f"{app}-9.9.9-linux-x86_64"
+    b = open(os.path.join(d, f), "rb").read()
+    assets.append({"platform": "linux-x86_64", "app": app, "file": f, "sha256": hashlib.sha256(b).hexdigest(), "size": len(b)})
+json.dump({"version": "9.9.9", "assets": assets}, open(os.path.join(d, "latest.json"), "w"))
+PY
+WANT=$(sha256sum "$REL/copysync-agent-9.9.9-linux-x86_64" | cut -d' ' -f1)
+for i in $(seq 1 30); do
+  [ "$(sha256sum "$A2/bin/copysync-agent" | cut -d' ' -f1)" = "$WANT" ] && break; napp 1
+done
+rm -f "$REL/latest.json" # the relaunched build still says 0.x — stop it from updating again
+[ "$(sha256sum "$A2/bin/copysync-agent" | cut -d' ' -f1)" = "$WANT" ] && pass "agent binary replaced by the verified release" || { fail "agent binary not updated"; tail -5 "$A2/cfg/copysync/logs/engine.log" | sed 's/^/    /'; }
+[ "$(cat "$A2/bin/copysync-gui")" = "GUI-v9" ] && pass "sibling GUI updated in the same release" || fail "GUI not updated"
+grep -q "installed 9.9.9" "$A2/cfg/copysync/logs/engine.log" && pass "update logged" || fail "no 'installed' log line"
+napp 4
+NEWPID=$(pgrep -f "$A2/bin/copysync-agent serve" | head -1)
+if [ -n "$NEWPID" ] && [ "$NEWPID" != "$A2PID" ] && a2 "$A2/bin/copysync-agent" status | grep -q '"connected":true'; then
+  pass "agent relaunched itself on the new binary and reconnected (pid $A2PID → $NEWPID)"
+  PIDS+=("$NEWPID")
+else
+  fail "agent did not relaunch (pid now '${NEWPID}')"; tail -5 "$A2/serve.out" | sed 's/^/    /'
+fi
+# A tampered release (hash mismatch) must not be installed.
+cp "$A2/bin/copysync-agent" "$W/before.bin"
+echo "tampered" > "$REL/copysync-gui-9.9.9-linux-x86_64"
+python3 - "$REL" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+json.dump({"version": "9.9.10", "assets": [{"platform": "linux-x86_64", "app": "copysync-gui", "file": "copysync-gui-9.9.9-linux-x86_64", "sha256": "00" * 32, "size": 9}]}, open(os.path.join(d, "latest.json"), "w"))
+PY
+for i in $(seq 1 20); do grep -q "sha256 mismatch" "$A2/cfg/copysync/logs/engine.log" && break; napp 1; done
+rm -f "$REL/latest.json"
+[ "$(cat "$A2/bin/copysync-gui")" = "GUI-v9" ] && pass "release with a wrong sha256 was refused" || fail "tampered release installed!"
+grep -q "sha256 mismatch" "$A2/cfg/copysync/logs/engine.log" && pass "mismatch logged (a check really ran)" || { fail "no mismatch log"; grep "\[update\]" "$A2/cfg/copysync/logs/engine.log" | tail -6 | sed 's/^/    /'; }
 
 echo
 echo "=== F: SIGTERM removes the socket file ==="

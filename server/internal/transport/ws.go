@@ -153,6 +153,7 @@ func serve(parent context.Context, d Deps, c *websocket.Conn, remote string) {
 	go writePump(ctx, d, c, client, dev.ID, &lastActivity)
 	go idleWatchdog(ctx, d, c, dev.ID, remote, &lastActivity)
 	d.Hub.Register(client)
+	defer client.Stop() // after Unregister (LIFO): releases a parked feedQueue
 	defer d.Hub.Unregister(client)
 
 	// 2b) Token rotation: if the server re-issued this device's token, deliver it

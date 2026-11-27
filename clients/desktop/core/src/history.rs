@@ -79,12 +79,17 @@ pub fn at_rest_key(data_dir: &std::path::Path) -> [u8; 32] {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         if let Ok(entry) = keyring::Entry::new("copysync", "history-key") {
-            if let Ok(b64) = entry.get_password() {
-                if let Ok(raw) = STANDARD.decode(&b64) {
-                    if let Ok(k) = <[u8; 32]>::try_from(raw.as_slice()) {
+            match entry.get_password() {
+                Ok(b64) => {
+                    if let Some(k) = STANDARD.decode(&b64).ok().and_then(|raw| <[u8; 32]>::try_from(raw.as_slice()).ok()) {
                         return k;
                     }
                 }
+                Err(keyring::Error::NoEntry) => {}
+                // Locked / not-yet-ready credential store (agent autostarted before
+                // Credential Manager): NEVER overwrite the stored key — that made
+                // every existing row undecryptable forever. Session-only key.
+                Err(_) => return e2e::random_key(),
             }
             let k = e2e::random_key();
             let _ = entry.set_password(&STANDARD.encode(k));
@@ -92,10 +97,14 @@ pub fn at_rest_key(data_dir: &std::path::Path) -> [u8; 32] {
         }
     }
     let kf = data_dir.join("history.key");
-    if let Ok(b) = std::fs::read(&kf) {
-        if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
-            return k;
+    match std::fs::read(&kf) {
+        Ok(b) => {
+            if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
+                return k;
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return e2e::random_key(), // unreadable: don't replace it
     }
     let k = e2e::random_key();
     let _ = std::fs::write(&kf, k);

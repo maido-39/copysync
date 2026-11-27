@@ -91,9 +91,9 @@ func (s *Store) AckQueueItems(id model.DeviceID, keys []uint64) error {
 				return err
 			}
 		}
-		if k, _ := qb.Cursor().First(); k == nil {
-			return root.DeleteBucket([]byte(id))
-		}
+		// Keep the (possibly now empty) bucket: deleting it resets NextSequence,
+		// so a concurrently enqueued item could reuse a key a pending ack or a
+		// feedQueue cursor (`after`) still refers to.
 		return nil
 	})
 }
@@ -165,19 +165,7 @@ func (s *Store) PurgeExpiredQueueItems(now time.Time, ttl time.Duration) (int, e
 				}
 			}
 		}
-		// Drop now-empty device queues.
-		var empties [][]byte
-		_ = root.ForEachBucket(func(k []byte) error {
-			empty := true
-			_ = root.Bucket(k).ForEach(func(_, _ []byte) error { empty = false; return nil })
-			if empty {
-				empties = append(empties, append([]byte(nil), k...))
-			}
-			return nil
-		})
-		for _, k := range empties {
-			_ = root.DeleteBucket(k)
-		}
+		// Empty buckets are kept (see AckQueueItems: deleting resets NextSequence).
 		return nil
 	})
 	return removed, err

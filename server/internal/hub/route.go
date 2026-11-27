@@ -109,6 +109,14 @@ func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
 					allowedList = append(allowedList, id)
 				}
 			}
+			// Re-referencing a blob (same file sent again to other targets) must
+			// ADD recipients: replacing the set made an earlier, still-queued
+			// recipient's GET 404.
+			if cur, exists := h.blobACL[ev.BlobID]; exists {
+				for d := range cur.allowed {
+					addAllowed(d)
+				}
+			}
 			addAllowed(ev.OriginDevice)
 			for _, d := range targets {
 				addAllowed(d.ID)

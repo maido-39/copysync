@@ -113,7 +113,8 @@ class SyncService : Service() {
     // exits promptly and rebuilds on the new interface instead of blocking up to a
     // full backoff cycle on the dead one.
     private val netGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    @Volatile private var threshold: Long = 0 // bytes; files over this go on demand (from hello_ok)
+    @Volatile private var threshold: Long = 0 // bytes; files over this go on demand (from hello_ok; seeded from Settings)
+    @Volatile private var blobCap: Long = 0 // server's per-blob cap (hello_ok); 0 = unknown
     @Volatile private var key: ByteArray? = null // E2E group key (null = off)
     private var kid: String = ""
     @Volatile private var keyChecked = false
@@ -232,14 +233,16 @@ class SyncService : Service() {
     @Synchronized
     private fun ensureKey() {
         if (keyChecked) return
-        keyChecked = true
         val pass = secrets.e2ePass
         val sid = settings.serverId
         if (!pass.isNullOrEmpty() && !sid.isNullOrEmpty()) {
+            // A throw here (OOM on a low-heap phone) leaves keyChecked false, so the
+            // next clip retries instead of silently going out as PLAINTEXT.
             key = E2eCrypto.deriveKey(pass, sid)
             kid = E2eCrypto.keyId(key!!)
             DebugLog.i("E2E enabled (keyId=$kid)")
         }
+        keyChecked = true
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -248,6 +251,9 @@ class SyncService : Service() {
         super.onCreate()
         DebugLog.v("svc") { "onCreate" }
         Notifications.ensureChannels(this)
+        // Known before the first hello_ok of this process (a Share right at start
+        // was otherwise uploaded eagerly to every peer, however large).
+        threshold = settings.onDemandThreshold
         acquireLocks()
         registerNetworkCallback()
     }
@@ -515,6 +521,15 @@ class SyncService : Service() {
                         DebugLog.w("source file for '${c.name}' is gone (cache pruned?) — dropping")
                         return
                     }
+                    val cap = blobCap
+                    if (cap > 0 && c.size > cap) {
+                        // Advertised anyway it would be pulled, its PUT refused (413), and the
+                        // peer would time out 60 s later while history said "sent".
+                        DebugLog.w("'${c.name}' (${c.size} bytes) exceeds the server blob cap ($cap) — not sent")
+                        SyncState.lastEvent.value = "× ${c.name}: 서버 허용 크기 초과"
+                        refreshNotification()
+                        return
+                    }
                     // Snapshot both channels: a reconnect can null/replace them mid-send,
                     // and `blob?.put` on a null would otherwise read as SUCCESS.
                     val b = blob
@@ -697,7 +712,15 @@ class SyncService : Service() {
         }.getOrDefault(ev.sha256)
         // Small images: keep a decrypted preview for the history thumbnail + notification.
         val thumb: ByteArray? = if (imageMime != null && size <= PREVIEW_CAP_BYTES) runCatching { tmp.readBytes() }.getOrNull() else null
-        thumb?.let { runCatching { File(ClipCache.srcDir(this), blobId.removePrefix("sha256:")).writeBytes(it); ClipCache.pruneSrc(this) } }
+        // In clip-thumb, NOT clip-src: clip-src is what blob_request serves, and a
+        // decrypted preview filed under the ciphertext id would be handed to the server.
+        thumb?.let {
+            runCatching {
+                val td = File(cacheDir, "clip-thumb").apply { mkdirs() }
+                File(td, blobId.removePrefix("sha256:")).writeBytes(it)
+                ClipCache.prune(td, 120L * 1024 * 1024)
+            }
+        }
         capture?.applyInboundFile(tmp, nm, plainSha, ev.group, settings.sensitiveMark)
         tmp.delete() // moved by applyInboundFile; removes it if that failed
         scheduleAutoClear(plainSha)
@@ -883,6 +906,7 @@ class SyncService : Service() {
                 threshold = ok?.onDemandThreshold ?: 0
                 settings.onDemandThreshold = threshold
                 maxMsg = ok?.maxMsg ?: 0
+                blobCap = ok?.blobCap ?: 0
                 if (settings.needsRepair) settings.needsRepair = false
                 SyncState.needsRepair.value = false
                 if (ok?.e2e == true) {
@@ -1039,6 +1063,7 @@ class SyncService : Service() {
     }
 
     private fun refreshNotification() {
+        if (destroyed) return
         val text = SyncState.lastEvent.value.ifEmpty { SyncState.status.value }
         runCatching {
             getSystemService(NotificationManager::class.java).notify(
@@ -1058,13 +1083,18 @@ class SyncService : Service() {
         }
     }
 
+    @Volatile private var destroyed = false
+
     override fun onDestroy() {
+        destroyed = true
         DebugLog.v("svc") { "onDestroy" }
         SyncState.running.value = false
         SyncState.connected.value = false
         capture?.stop()
         capture = null
-        ws?.close()
+        // Null first: the server's close frame then fails the `ws !== w` session
+        // guard instead of re-posting a "disconnected" notification for a dead service.
+        ws.also { ws = null }?.close()
         // Release the ConnectivityManager NetworkCallback (P0).
         runCatching { networkCallback?.let { connectivityMgr?.unregisterNetworkCallback(it) } }
             .onFailure { DebugLog.w("unregisterNetworkCallback failed: ${it.message}") }

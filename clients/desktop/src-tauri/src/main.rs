@@ -102,10 +102,7 @@ fn set_shortcut(app: AppHandle, state: State<'_, AppState>, accel: String) -> Re
         return Err(e);
     }
     *state.quick_panel_shortcut.lock().unwrap_or_else(|e| e.into_inner()) = accel.clone();
-    if let Ok(mut cfg) = Config::load(&state.cfg_path) {
-        cfg.quick_panel_shortcut = accel;
-        let _ = cfg.save(&state.cfg_path);
-    }
+    let _ = Config::modify(&state.cfg_path, |c| { c.quick_panel_shortcut = accel; });
     Ok(())
 }
 
@@ -248,10 +245,7 @@ fn get_privacy_filter(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 fn set_privacy_filter(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.exclude_sensitive.store(enabled, Ordering::Relaxed);
-    if let Ok(mut cfg) = Config::load(&state.cfg_path) {
-        cfg.exclude_sensitive = enabled;
-        let _ = cfg.save(&state.cfg_path);
-    }
+    let _ = Config::modify(&state.cfg_path, |c| { c.exclude_sensitive = enabled; });
     Ok(())
 }
 
@@ -264,10 +258,7 @@ fn get_auto_clear(state: State<'_, AppState>) -> u64 {
 #[tauri::command]
 fn set_auto_clear(state: State<'_, AppState>, secs: u64) -> Result<(), String> {
     state.auto_clear_secs.store(secs, Ordering::Relaxed);
-    if let Ok(mut cfg) = Config::load(&state.cfg_path) {
-        cfg.auto_clear_secs = secs;
-        let _ = cfg.save(&state.cfg_path);
-    }
+    let _ = Config::modify(&state.cfg_path, |c| { c.auto_clear_secs = secs; });
     Ok(())
 }
 
@@ -280,10 +271,7 @@ fn get_mark_sensitive(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 fn set_mark_sensitive(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.mark_sensitive.store(enabled, Ordering::Relaxed);
-    if let Ok(mut cfg) = Config::load(&state.cfg_path) {
-        cfg.mark_received_sensitive = enabled;
-        let _ = cfg.save(&state.cfg_path);
-    }
+    let _ = Config::modify(&state.cfg_path, |c| { c.mark_received_sensitive = enabled; });
     Ok(())
 }
 

@@ -31,7 +31,8 @@ class MdnsDiscovery(ctx: Context) {
                     nsd.resolveService(info, object : NsdManager.ResolveListener {
                         override fun onResolveFailed(i: NsdServiceInfo, e: Int) {}
                         override fun onServiceResolved(i: NsdServiceInfo) {
-                            val host = i.host?.hostAddress ?: return
+                            val addr = i.host?.hostAddress?.substringBefore('%') ?: return // drop the zone id
+                            val host = if (addr.contains(':')) "[$addr]" else addr
                             main.post { onFound(i.serviceName, "https://$host:${i.port}") }
                         }
                     })

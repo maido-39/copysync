@@ -258,6 +258,14 @@ impl Outbound {
 /// single-instance lock / IPC endpoint is free by then — and exit now.
 pub fn relaunch_and_exit() -> ! {
     let exe = std::env::current_exe().unwrap_or_default();
+    // Linux: once the running binary was replaced (the self-update renames the new
+    // one over it), /proc/self/exe reads "<path> (deleted)" — relaunch the PATH,
+    // which now holds the new build.
+    let exe = exe
+        .to_str()
+        .and_then(|s| s.strip_suffix(" (deleted)"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or(exe);
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
     {

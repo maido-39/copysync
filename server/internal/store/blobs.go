@@ -65,7 +65,17 @@ func (s *Store) SetBlobACL(id model.BlobID, origin model.DeviceID, allowed []mod
 			e = model.BlobEntry{ID: id}
 		}
 		e.Origin = origin
-		e.Allowed = allowed
+		// Union with the recipients already on record (the in-memory ACL may have
+		// been pruned while the earlier recipients were still queued).
+		seen := make(map[model.DeviceID]bool, len(e.Allowed)+len(allowed))
+		merged := make([]model.DeviceID, 0, len(e.Allowed)+len(allowed))
+		for _, d := range append(append([]model.DeviceID(nil), e.Allowed...), allowed...) {
+			if !seen[d] {
+				seen[d] = true
+				merged = append(merged, d)
+			}
+		}
+		e.Allowed = merged
 		return putJSON(b, []byte(id), e)
 	})
 }

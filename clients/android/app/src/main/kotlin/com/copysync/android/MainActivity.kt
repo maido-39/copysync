@@ -26,6 +26,16 @@ import com.copysync.android.ui.DownloadReq
 import com.copysync.android.ui.PendingDownload
 
 class MainActivity : ComponentActivity() {
+    override fun onResume() {
+        super.onResume()
+        com.copysync.android.capture.ClipboardCaptureEngine.uiVisible = true
+    }
+
+    override fun onPause() {
+        com.copysync.android.capture.ClipboardCaptureEngine.uiVisible = false
+        super.onPause()
+    }
+
     private val requestNotif =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
