@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,15 +150,18 @@ type harness struct {
 	t     *testing.T
 	st    *fakeStore
 	h     *hub.Hub
-	clock time.Time
+	clock atomic.Int64 // unix nanos; read by hub goroutines, advanced by tests
 }
+
+func (hs *harness) advance(d time.Duration) { hs.clock.Add(int64(d)) }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	st := newFakeStore()
-	hs := &harness{t: t, st: st, clock: time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC)}
+	hs := &harness{t: t, st: st}
+	hs.clock.Store(time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC).UnixNano())
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	hs.h = hub.New(st, log, func() time.Time { return hs.clock }, "srv", "Test")
+	hs.h = hub.New(st, log, func() time.Time { return time.Unix(0, hs.clock.Load()).UTC() }, "srv", "Test")
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go hs.h.Run(ctx)
@@ -300,10 +304,63 @@ func TestExplicitTargetsAndOfflineQueue(t *testing.T) {
 	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 0 }, "queue acked after delivery")
 }
 
+// Offline backlog thresholds: items older than the TTL are dropped AT DELIVERY
+// (not only by the periodic purge), the depth cap keeps only the newest, and
+// replayed items carry queued=true so receivers do not notify for each.
+func TestQueueBacklogThresholds(t *testing.T) {
+	hs := newHarness(t)
+	a, b := hs.device("A", ""), hs.device("B", "")
+	hs.connect(a, 8)
+	to := model.Targets{Devices: []model.DeviceID{b.ID}}
+	hs.h.Route(textClip("old", a.ID, "stale", to))
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 1 }, "stale clip persisted")
+	hs.advance(2 * time.Hour) // past the 1 h default TTL
+	for i := 0; i < 25; i++ { // more than the default depth of 20
+		hs.h.Route(textClip(fmt.Sprintf("n%d", i), a.ID, fmt.Sprintf("fresh-%d", i), to))
+	}
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 20 }, "depth cap keeps the newest 20")
+	cb := hs.connect(b, 64)
+	first := decodeClip(t, hs.recv(cb, protocol.TypeClip))
+	if first.InlineText != "fresh-5" || !first.Queued {
+		t.Fatalf("first delivered = %q queued=%v, want fresh-5 (oldest surviving) queued=true", first.InlineText, first.Queued)
+	}
+	for i := 6; i < 25; i++ {
+		if got := decodeClip(t, hs.recv(cb, protocol.TypeClip)); got.InlineText != fmt.Sprintf("fresh-%d", i) {
+			t.Fatalf("delivered %q, want fresh-%d", got.InlineText, i)
+		}
+	}
+	hs.expectNone(cb, protocol.TypeClip)
+	// Live clips are never marked queued, even if a client sets the flag.
+	forged := textClip("live", a.ID, "live", to)
+	forged.Queued = true
+	hs.h.Route(forged)
+	if got := decodeClip(t, hs.recv(cb, protocol.TypeClip)); got.Queued {
+		t.Fatal("live clip marked queued")
+	}
+}
+
+// A stored queue older than the TTL is dropped at delivery even before the
+// housekeeping purge runs.
+func TestQueueTTLAtDelivery(t *testing.T) {
+	hs := newHarness(t)
+	a, b := hs.device("A", ""), hs.device("B", "")
+	hs.connect(a, 8)
+	hs.h.Route(textClip("x", a.ID, "expired", model.Targets{Devices: []model.DeviceID{b.ID}}))
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 1 }, "clip persisted")
+	hs.advance(61 * time.Minute)
+	cb := hs.connect(b, 8)
+	hs.expectNone(cb, protocol.TypeClip)
+	waitFor(t, func() bool { return hs.st.queueLen(b.ID) == 0 }, "expired item acked away")
+}
+
 func TestQueueLargerThanInitialBatchIsFullyFed(t *testing.T) {
 	hs := newHarness(t)
 	a, b := hs.device("A", ""), hs.device("B", "")
 	hs.connect(a, 8)
+	hs.st.mu.Lock()
+	hs.st.settings.QueueDepthPerDevice = 200 // this test is about paging, not the backlog cap
+	hs.st.mu.Unlock()
+	hs.h.RefreshSettings()
 	const n = 130 // > registerBatch(48) and > a 64-slot send buffer: exercises feedQueue paging
 	for i := 0; i < n; i++ {
 		hs.h.Route(textClip(fmt.Sprintf("q%03d", i), a.ID, fmt.Sprintf("m%d", i), model.Targets{All: true}))

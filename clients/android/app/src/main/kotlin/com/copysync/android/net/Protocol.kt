@@ -89,6 +89,10 @@ data class ClipEvent(
     val sha256: String = "",
     val enc: EncMeta? = null,
     val targets: JsonElement = JsonPrimitive("all"),
+    /** Ties the clips of one copy (several files / a folder) together. */
+    val group: String? = null,
+    /** Server-set on clips replayed from the offline queue: apply quietly. */
+    val queued: Boolean = false,
 )
 
 /** Marks a clip payload as E2E ciphertext. */

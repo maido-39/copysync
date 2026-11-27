@@ -7,6 +7,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,5 +201,37 @@ func TestLegacyClaimAcceptsFullCode(t *testing.T) {
 	c, resp := postJSON(t, h, "/pair/claim", map[string]string{"otp": code, "deviceName": "old", "platform": "linux"})
 	if c != http.StatusOK || resp["token"] == "" {
 		t.Fatalf("legacy claim with full code: %d %v", c, resp)
+	}
+}
+
+func TestReleaseChannelNeedsADeviceToken(t *testing.T) {
+	s, _ := newPairingServer(t)
+	dir := t.TempDir()
+	s.releasesDir = dir
+	if err := os.WriteFile(filepath.Join(dir, "latest.json"), []byte(`{"version":"9.9.9"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.validateBlobToken = func(tok string) (model.Device, bool) { return model.Device{ID: "d"}, tok == "good" }
+	h := s.Handler()
+	get := func(path, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	if rr := get("/releases/latest.json", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("no token → %d", rr.Code)
+	}
+	if rr := get("/releases/latest.json", "bad"); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("bad token → %d", rr.Code)
+	}
+	if rr := get("/releases/latest.json", "good"); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "9.9.9") {
+		t.Fatalf("good token → %d %q", rr.Code, rr.Body.String())
+	}
+	if rr := get("/releases/..%2Fcopysync.db", "good"); rr.Code != http.StatusNotFound {
+		t.Fatalf("traversal → %d", rr.Code)
 	}
 }

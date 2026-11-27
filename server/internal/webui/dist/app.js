@@ -339,8 +339,8 @@
       ["pools", "풀 목록 (쉼표 구분)", "list", "기기는 이 풀들 중 하나에 속하며 같은 풀끼리만 동기화됩니다. 'default'는 항상 포함됩니다."],
     ] },
     { title: "보존", fields: [
-      ["queueDepthPerDevice", "오프라인 큐 깊이", "int", "오프라인 기기당 최대 보관 클립 수."],
-      ["queueItemTtlSeconds", "큐 항목 TTL(초)", "int", "이보다 오래된 큐 항목은 폐기."],
+      ["queueDepthPerDevice", "오프라인 누적 최대 개수", "int", "오프라인 기기에 보관할 최대 클립 수(최신 것만 유지). 재접속 시 이만큼만 전달됩니다. 기본 20."],
+      ["queueItemTtlSeconds", "오프라인 누적 보관 시간(초)", "int", "이보다 오래된 클립은 재접속해도 전달하지 않고 폐기합니다. 기본 3600(1시간)."],
       ["blobTtlSeconds", "블롭 TTL(초)", "int", "참조 없는 블롭을 이 시간 후 삭제."],
     ] },
     { title: "보안 · 세션", fields: [

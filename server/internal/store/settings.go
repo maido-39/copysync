@@ -15,6 +15,7 @@ func (s *Store) GetSettings() (config.RuntimeSettings, error) {
 		_, e := getJSON(tx.Bucket(bucketSettings), keyRuntimeSettings, &settings)
 		return e
 	})
+	settings.MigrateLegacyQueueDefaults()
 	settings.Normalize()
 	return settings, err
 }

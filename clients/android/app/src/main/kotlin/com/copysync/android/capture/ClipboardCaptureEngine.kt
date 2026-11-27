@@ -25,7 +25,9 @@ private const val DEBOUNCE_MS = 120L
 /** A captured clipboard item: plain text, or binary content (image or file). */
 sealed interface Captured {
     data class Text(val text: String, val html: String? = null) : Captured
-    data class Binary(val file: File, val mime: String, val name: String, val size: Long, val sha: String) : Captured
+    /** [group] ties several items of ONE copy together (multi-select share/copy),
+     *  so the receiver pastes them as one set. */
+    data class Binary(val file: File, val mime: String, val name: String, val size: Long, val sha: String, val group: String? = null) : Captured
 }
 
 /**
@@ -109,14 +111,16 @@ class ClipboardCaptureEngine(
 
     /** One capture pass on the worker thread: read, echo-suppress, emit. */
     private fun readAndEmit() {
-        val captured = readClip()
-        if (captured == null) {
+        val items = readClip()
+        if (items.isEmpty()) {
             lastStatus = "read blocked/empty"
             DebugLog.i("capture: read blocked/empty")
             return
         }
-        val key = captured.dedupKey()
-        if (guard.seenRecently(key)) {
+        // A multi-item copy (several images/files) is deduped as ONE unit, so an
+        // echo of our own multi-file inbound clip is suppressed as a whole.
+        val key = items.joinToString("|") { it.dedupKey() }
+        if (guard.seenRecently(key) || (items.size == 1 && guard.seenRecently(items[0].dedupKey()))) {
             lastStatus = "echo-suppressed"
             DebugLog.i("capture: echo-suppressed")
             return
@@ -124,26 +128,37 @@ class ClipboardCaptureEngine(
         guard.mark(key)
         lastActivitySha = key
         lastStatus = "captured"
-        DebugLog.i("capture: emitting ${captured.describe()}")
-        onCaptured(captured)
+        for (c in items) {
+            DebugLog.i("capture: emitting ${c.describe()}")
+            onCaptured(c)
+        }
     }
 
-    fun readClip(): Captured? {
-        clipboard.primaryClip?.let { clipToCaptured(it) }?.let { return it }
-        val clip = overlay.readWithFocus() ?: return null
+    fun readClip(): List<Captured> {
+        clipboard.primaryClip?.let { clipToCaptured(it) }?.takeIf { it.isNotEmpty() }?.let { return it }
+        val clip = overlay.readWithFocus() ?: return emptyList()
         return clipToCaptured(clip)
     }
 
-    private fun clipToCaptured(clip: ClipData): Captured? {
-        if (clip.itemCount == 0) return null
+    private fun clipToCaptured(clip: ClipData): List<Captured> {
+        if (clip.itemCount == 0) return emptyList()
+        val own = "${context.packageName}.fileprovider"
+        // Every URI item (multi-select copy), not just the first; they share a group.
+        val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+        if (uris.isNotEmpty()) {
+            // Our own FileProvider URIs are always an echo of an inbound clip we wrote.
+            if (uris.all { it.authority == own }) return emptyList()
+            val group = if (uris.size > 1) java.util.UUID.randomUUID().toString() else null
+            val bins = uris.filter { it.authority != own }.mapNotNull { cacheUri(it, clip, group) }
+            if (bins.isNotEmpty()) return bins
+        }
         val item = clip.getItemAt(0)
-        item.uri?.let { uri -> cacheUri(uri, clip)?.let { return it } }
         val text = item.coerceToText(context)?.toString()
-        return if (!text.isNullOrEmpty()) Captured.Text(text, item.htmlText) else null
+        return if (!text.isNullOrEmpty()) listOf(Captured.Text(text, item.htmlText)) else emptyList()
     }
 
     /** Stream a content URI to the source cache, computing its sha256. */
-    private fun cacheUri(uri: Uri, clip: ClipData): Captured.Binary? {
+    private fun cacheUri(uri: Uri, clip: ClipData, group: String? = null): Captured.Binary? {
         val mime = context.contentResolver.getType(uri)
             ?: clip.description?.takeIf { it.mimeTypeCount > 0 }?.getMimeType(0)
             ?: "application/octet-stream"
@@ -179,7 +194,7 @@ class ClipboardCaptureEngine(
         val dest = File(dir, sha)
         if (dest.exists()) tmp.delete() else tmp.renameTo(dest)
         pruneCache(dir)
-        return Captured.Binary(dest, mime, name, size, sha)
+        return Captured.Binary(dest, mime, name, size, sha, group)
     }
 
     private fun queryName(uri: Uri): String? = runCatching {
@@ -216,17 +231,26 @@ class ClipboardCaptureEngine(
             .onFailure { DebugLog.w("setPrimaryClip failed: ${it.message}") }
     }
 
-    /** Write an inbound image to the clipboard via a FileProvider URI. */
-    fun applyInboundImage(bytes: ByteArray, name: String, sensitive: Boolean = false) =
-        applyInboundFile(bytes, name, sensitive)
+    /** The multi-file copy currently on the clipboard: group id + its URIs. */
+    private var groupUris: Pair<String, MutableList<Uri>>? = null
 
-    /** Write an inbound file of ANY type to the clipboard via a FileProvider URI,
-     *  so a sub-threshold file is immediately pasteable (no manual download). */
-    fun applyInboundFile(bytes: ByteArray, name: String, sensitive: Boolean = false) {
-        val sha = sha256Hex(bytes)
+    /**
+     * Put an inbound file (any type, image included) on the clipboard via a
+     * FileProvider URI so it is immediately pasteable. [file] is MOVED into the
+     * clip-out cache. Members of one [group] (several files / a folder) are
+     * accumulated into ONE multi-item clip instead of replacing each other.
+     */
+    fun applyInboundFile(file: File, name: String, sha: String, group: String?, sensitive: Boolean = false) {
+        val uri = exportFile(file, name, group ?: sha.take(16)) ?: return
+        val uris = if (group != null && groupUris?.first == group) {
+            groupUris!!.second.apply { add(uri) }
+        } else {
+            mutableListOf(uri).also { groupUris = if (group != null) group to it else null }
+        }
+        val clip = ClipData.newUri(context.contentResolver, "CopySync", uris[0])
+        for (u in uris.drop(1)) clip.addItem(context.contentResolver, ClipData.Item(u))
         guard.mark(sha)
         lastActivitySha = sha
-        val clip = imageClip(bytes, name) ?: return
         if (sensitive) markSensitive(clip)
         writeClip(clip)
     }
@@ -248,22 +272,28 @@ class ClipboardCaptureEngine(
         lastActivitySha = ""
     }
 
-    private fun imageClip(bytes: ByteArray, name: String): ClipData? = runCatching {
-        val dir = File(context.cacheDir, "clip-out").apply { mkdirs() }
-        // Sanitize a remote-controlled name to a bare basename to prevent path
-        // traversal (e.g. "../../databases/history.db"). Strip any directory
-        // component using both separators and reject empty/"."/".." results.
-        val safe = name.substringAfterLast('/').substringAfterLast('\\')
+    private fun exportFile(src: File, name: String, sub: String): Uri? = runCatching {
+        val root = File(context.cacheDir, "clip-out")
+        // One sub-directory per copy, so two members of a group with the same
+        // base name (Folder/a.txt, Folder/sub/a.txt) don't overwrite each other.
+        val dir = File(root, sub.filter { it.isLetterOrDigit() || it == '-' }.ifEmpty { "x" })
+            .let { d -> generateSequence(0) { it + 1 }.map { if (it == 0) d else File(root, "${d.name}-$it") }.first { !File(it, safeName(name)).exists() } }
+            .apply { mkdirs() }
+        val f = File(dir, safeName(name))
+        // Defense-in-depth: never write outside the intended directory.
+        if (!f.canonicalPath.startsWith(root.canonicalPath + File.separator)) return@runCatching null
+        if (!src.renameTo(f)) { src.copyTo(f, overwrite = true); src.delete() }
+        ClipCache.pruneTree(root, ClipCache.OUT_CAP_BYTES)
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+    }.getOrNull()
+
+    /** A remote-controlled name reduced to a bare basename (no path traversal,
+     *  e.g. "../../databases/history.db" → "history.db"; folder copies arrive as
+     *  "Folder/sub/a.txt" and land as "a.txt"). */
+    private fun safeName(name: String): String =
+        name.substringAfterLast('/').substringAfterLast('\\')
             .ifBlank { "file" }
             .let { if (it == "." || it == "..") "file" else it }
-        val f = File(dir, safe)
-        // Defense-in-depth: never write outside the intended directory.
-        if (!f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) return@runCatching null
-        f.writeBytes(bytes)
-        ClipCache.prune(dir, ClipCache.OUT_CAP_BYTES)
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
-        ClipData.newUri(context.contentResolver, "CopySync", uri)
-    }.getOrNull()
 }
 
 private fun Captured.dedupKey(): String = when (this) {

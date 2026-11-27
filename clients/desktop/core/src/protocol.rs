@@ -199,6 +199,13 @@ pub struct ClipEvent {
     pub targets: Targets,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc: Option<EncMeta>,
+    /// Ties the clips of one copy (several files / a folder) together: the
+    /// receiver puts every member on its clipboard at once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// Server-set on clips replayed from the offline queue: apply quietly.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub queued: bool,
 }
 
 fn is_false(b: &bool) -> bool {

@@ -37,6 +37,7 @@ type Server struct {
 	blobStore         *blob.FsBlobStore
 	validateBlobToken func(string) (model.Device, bool)
 	downloadsDir      string
+	releasesDir       string
 	kickGC            func() // non-blocking request for an early GC pass (may be nil)
 
 	loginLimiter *ipLimiter
@@ -108,6 +109,7 @@ func New(c Config) *Server {
 		blobStore:         c.BlobStore,
 		validateBlobToken: c.ValidateBlobToken,
 		downloadsDir:      filepath.Join(c.DataDir, "downloads"),
+		releasesDir:       filepath.Join(c.DataDir, "releases"),
 		kickGC:            c.KickGC,
 		loginLimiter:      newIPLimiter(rate.Every(2*time.Second), 5),
 		pairLimiter:       newIPLimiter(rate.Every(2*time.Second), 5),
@@ -170,6 +172,7 @@ func (s *Server) Handler() http.Handler {
 
 	// File hosting: public download endpoints (gated by the DownloadsEnabled
 	// setting) + admin management (list / upload / delete).
+	mux.HandleFunc("GET /releases/{name}", s.handleReleaseFile)
 	mux.HandleFunc("GET /downloads/{$}", s.handleDownloadsIndex)
 	mux.HandleFunc("GET /downloads/{name}", s.handleDownloadFile)
 	mux.HandleFunc("GET /admin/downloads", s.requireAdmin(s.handleAdminDownloadsList))

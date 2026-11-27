@@ -1532,6 +1532,11 @@ impl App {
                 Event::Cliplog { msg } => {
                     self.logline(false, msg);
                 }
+                Event::Updated { version } => {
+                    // The agent replaced this executable too; restart into it.
+                    self.logline(false, format!("새 버전 {version} 설치됨 — GUI 재시작"));
+                    copysync_ipc::relaunch_and_exit();
+                }
             }
         }
         if history_dirty && self.tab == Tab::History {

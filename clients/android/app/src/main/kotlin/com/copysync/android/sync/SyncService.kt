@@ -20,6 +20,7 @@ import com.copysync.android.capture.ClipCache
 import com.copysync.android.capture.ClipboardCaptureEngine
 import com.copysync.android.data.ClipEntity
 import com.copysync.android.data.HistoryCrypto
+import com.copysync.android.data.Downloads
 import com.copysync.android.data.HistoryDb
 import com.copysync.android.data.Secrets
 import com.copysync.android.data.Settings
@@ -133,8 +134,11 @@ class SyncService : Service() {
     // queue and re-run the full send pipeline in order once (re)connected (after
     // hello_ok). Sensitive-filtered clips are never enqueued (they return before
     // reaching here). Oldest is dropped when the cap is exceeded.
-    private val OUTBOUND_QUEUE_CAP = 50
-    private val pendingOutbound = java.util.concurrent.ConcurrentLinkedDeque<Captured>()
+    // Backlog thresholds (count + age): after a long time offline only the newest
+    // few clips of the last hour are sent, not everything copied while away.
+    private val OUTBOUND_QUEUE_CAP = 20
+    private val OUTBOUND_MAX_AGE_MS = 60L * 60 * 1000
+    private val pendingOutbound = java.util.concurrent.ConcurrentLinkedDeque<Pair<Long, Captured>>()
     // Guards the flush so a reconnect racing with an in-progress flush can't run
     // two drains concurrently (which would double-send).
     @Volatile private var flushing = false
@@ -145,7 +149,7 @@ class SyncService : Service() {
      * calling this — never enqueue them.
      */
     private fun enqueueOutbound(c: Captured, why: String) {
-        pendingOutbound.addLast(c)
+        pendingOutbound.addLast(System.currentTimeMillis() to c)
         while (pendingOutbound.size > OUTBOUND_QUEUE_CAP) {
             pendingOutbound.pollFirst()
             DebugLog.w("outbound queue full (cap=$OUTBOUND_QUEUE_CAP) — dropped oldest pending clip")
@@ -167,7 +171,11 @@ class SyncService : Service() {
                 var remaining = pendingOutbound.size
                 DebugLog.i("flushing $remaining queued outbound clip(s)")
                 while (remaining-- > 0 && SyncState.connected.value) {
-                    val c = pendingOutbound.pollFirst() ?: break
+                    val (at, c) = pendingOutbound.pollFirst() ?: break
+                    if (System.currentTimeMillis() - at > OUTBOUND_MAX_AGE_MS) {
+                        DebugLog.i("dropping queued outbound clip older than ${OUTBOUND_MAX_AGE_MS / 60000} min")
+                        continue
+                    }
                     runCatching { sendCaptured(c, fromQueue = true) }
                         .onFailure { DebugLog.e("svc", "queued send failed — dropping", it) }
                 }
@@ -391,13 +399,14 @@ class SyncService : Service() {
         val name = intent.getStringExtra("name") ?: "file"
         val mime = intent.getStringExtra("mime") ?: "application/octet-stream"
         val size = intent.getLongExtra("size", 0)
+        val group = intent.getStringExtra("group")
         val file = File(File(cacheDir, "clip-src"), sha)
         if (!file.exists()) {
             DebugLog.w("shared file missing: $sha")
             return
         }
         DebugLog.i("share → sending $name ($size bytes)")
-        onCaptured(Captured.Binary(file, mime, name, size, sha))
+        onCaptured(Captured.Binary(file, mime, name, size, sha, group))
     }
 
     private fun startCapture() {
@@ -584,7 +593,7 @@ class SyncService : Service() {
                             if (threshold > 0 && c.size > threshold) {
                                 // On demand: the ciphertext file stays parked in clip-src and is
                                 // streamed by putFile when the server's blob_request arrives.
-                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))) {
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets(), group = c.group))) {
                                     enqueueOutbound(c, "on-demand advertise not sent")
                                     return
                                 }
@@ -597,7 +606,7 @@ class SyncService : Service() {
                                     return
                                 }
                                 DebugLog.v("blob") { "putFile result OK (e2e $blobId)" }
-                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets()))) {
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = ctSha, enc = em, targets = currentTargets(), group = c.group))) {
                                     enqueueOutbound(c, "clip frame not sent after e2e upload")
                                     return
                                 }
@@ -611,7 +620,7 @@ class SyncService : Service() {
                             val blobId = "sha256:" + c.sha
                             stashThumb(blobId)
                             if (threshold > 0 && c.size > threshold) {
-                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = c.sha, targets = currentTargets()))) {
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = true, size = c.size, sha256 = c.sha, targets = currentTargets(), group = c.group))) {
                                     enqueueOutbound(c, "on-demand advertise not sent")
                                     return
                                 }
@@ -626,7 +635,7 @@ class SyncService : Service() {
                                     return
                                 }
                                 DebugLog.v("blob") { "putFile result OK ($blobId)" }
-                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = c.sha, targets = currentTargets()))) {
+                                if (!w.sendClip(ClipEvent(id = UUID.randomUUID().toString(), seq = seq.incrementAndGet(), mime = listOf(c.mime), name = c.name, blobId = blobId, onDemand = false, size = c.size, sha256 = c.sha, targets = currentTargets(), group = c.group))) {
                                     enqueueOutbound(c, "clip frame not sent after upload")
                                     return
                                 }
@@ -642,6 +651,69 @@ class SyncService : Service() {
             refreshNotification()
         }
     }
+
+    /** Files up to this are fetched automatically and put on the clipboard. */
+    private val AUTO_APPLY_CAP = 100L * 1024 * 1024
+
+    /**
+     * An inbound image/file: download it (streamed to disk, decrypted as it
+     * streams — no whole-file copies in memory) and put it on the clipboard so it
+     * pastes natively, like a text clip. Applies to eager AND on-demand blobs up
+     * to [AUTO_APPLY_CAP] (on-demand ones only on an unmetered network, so a big
+     * file isn't silently pulled over mobile data); anything else is recorded as
+     * "downloadable" (tap to save). Members of one copy (ev.group) accumulate
+     * into one multi-item clip.
+     */
+    private suspend fun receiveBlob(ev: ClipEvent, imageMime: String?) {
+        val blobId = ev.blobId ?: return
+        val nm = ev.name ?: imageMime?.let { "image." + it.substringAfter('/').substringBefore(';').ifEmpty { "img" } } ?: "file"
+        val mime = ev.mime.firstOrNull() ?: "*/*"
+        val kind = if (imageMime != null) "image" else "file"
+        val enc = ev.enc != null
+        val encAlg = ev.enc?.alg.orEmpty()
+        val metered = runCatching { getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered ?: true }.getOrDefault(true)
+        val auto = ev.size in 1L..AUTO_APPLY_CAP && (!ev.onDemand || !metered)
+        suspend fun downloadable(why: String) {
+            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, blobId, nm, ev.size, mime, enc = enc, encAlg = encAlg))
+            if (!ev.queued) Notifications.notifyDownloadable(this, ev.originDeviceId, blobId, nm, mime, enc, encAlg)
+            SyncState.lastEvent.value = "↓ $nm (download)"
+            DebugLog.i("received file metadata: $nm (${ev.size} bytes, onDemand=${ev.onDemand}, e2e=$enc) — $why")
+        }
+        if (!auto) return downloadable(if (ev.size > AUTO_APPLY_CAP) "over auto-apply cap" else "on-demand over metered network")
+        ensureKey()
+        val tmp = File(File(cacheDir, "clip-in").apply { mkdirs() }, blobId.removePrefix("sha256:") + "-" + UUID.randomUUID())
+        val ok = runCatching { Downloads.fetchToFile(this, blobId, tmp, enc, encAlg) }
+            .onFailure { DebugLog.w("inbound $kind fetch/decrypt failed for $blobId: ${it.message}") }
+            .isSuccess
+        if (!ok) { tmp.delete(); return downloadable("fetch failed") }
+        val size = tmp.length()
+        val plainSha = runCatching {
+            tmp.inputStream().use { inp -> // streamed: the file may be ~100 MB
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                while (true) { val n = inp.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+                md.digest().joinToString("") { "%02x".format(it) }
+            }
+        }.getOrDefault(ev.sha256)
+        // Small images: keep a decrypted preview for the history thumbnail + notification.
+        val thumb: ByteArray? = if (imageMime != null && size <= PREVIEW_CAP_BYTES) runCatching { tmp.readBytes() }.getOrNull() else null
+        thumb?.let { runCatching { File(ClipCache.srcDir(this), blobId.removePrefix("sha256:")).writeBytes(it); ClipCache.pruneSrc(this) } }
+        capture?.applyInboundFile(tmp, nm, plainSha, ev.group, settings.sensitiveMark)
+        tmp.delete() // moved by applyInboundFile; removes it if that failed
+        scheduleAutoClear(plainSha)
+        dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { plainSha }, kind, blobId, nm, size, mime, enc = enc, encAlg = encAlg))
+        val label = (if (imageMime != null) "🖼 " else "📎 ") + nm.substringAfterLast('/')
+        if (!ev.queued && (ev.group == null || groupNotified.add(ev.group))) {
+            Notifications.notifyClip(this, ev.originDeviceId, if (ev.group != null) "$label 외 여러 파일" else label, thumb)
+        }
+        SyncState.lastEvent.value = "↓ ${nm.substringAfterLast('/')} → 클립보드"
+        DebugLog.i("received $kind → clipboard: $nm ($size bytes, onDemand=${ev.onDemand}, e2e=$enc, group=${ev.group})")
+    }
+
+    /** Groups already announced (one notification per multi-file copy). */
+    private val groupNotified: MutableSet<String> = java.util.Collections.newSetFromMap(object : java.util.LinkedHashMap<String, Boolean>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?) = size > 64
+    })
 
     private fun fileEntity(
         clipId: String, dir: String, origin: String, sha: String,
@@ -922,90 +994,15 @@ class SyncService : Service() {
                         // in full in a heads-up popup and kept in the ongoing notification
                         // (both visible on the lock screen). Mask it everywhere.
                         if (sensitive) {
-                            Notifications.notifyClip(this, ev.originDeviceId, "🔒 민감한 내용 (미리보기 숨김)", secret = true)
+                            if (!ev.queued) Notifications.notifyClip(this, ev.originDeviceId, "🔒 민감한 내용 (미리보기 숨김)", secret = true)
                             SyncState.lastEvent.value = "↓ 🔒 민감한 내용"
                         } else {
-                            Notifications.notifyClip(this, ev.originDeviceId, text)
+                            if (!ev.queued) Notifications.notifyClip(this, ev.originDeviceId, text)
                             SyncState.lastEvent.value = "↓ ${text.take(40)}"
                         }
                         DebugLog.i("received text (e2e=${ev.enc != null}, readable=$readable, sensitive=$sensitive)")
                     }
-                    // Eager or on-demand alike, only up to the cap: an eager image is
-                    // fetched whole into memory (+ a decrypted copy + a bitmap), so a
-                    // 30 MB PNG from a desktop was three copies → OOM. Above the cap it
-                    // falls through to the "downloadable" branch instead.
-                    ev.blobId != null && imageMime != null && ev.size in 1L..PREVIEW_CAP_BYTES -> {
-                        // Any image (eager, or on-demand within the cap) is fetched + decrypted +
-                        // cached locally so the history list can render a real thumbnail.
-                        ensureKey()
-                        // On-demand previews trigger a server broker-pull from the
-                        // origin (up to ~60s), so use the long-timeout pull client;
-                        // eager bytes are already uploaded and use the snappy client.
-                        val fetcher = if (ev.onDemand) blobPull else blob
-                        var data = runCatching { fetcher?.get(ev.blobId!!) }.getOrNull()
-                        if (data != null && ev.enc != null) {
-                            val k = key
-                            data = if (k != null) runCatching { E2eCrypto.openAny(k, ev.enc!!.alg, data!!) }.getOrNull() else null
-                        }
-                        val ext = imageMime.substringAfter('/').substringBefore(';').ifEmpty { "img" }
-                        val nm = ev.name ?: "image.$ext"
-                        if (data != null) {
-                            runCatching { // decrypted preview cache (device-only), keyed by blob sha
-                                File(ClipCache.srcDir(this), ev.blobId!!.removePrefix("sha256:")).writeBytes(data!!)
-                                ClipCache.pruneSrc(this)
-                            }
-                            if (!ev.onDemand) {
-                                capture?.applyInboundImage(data!!, nm, settings.sensitiveMark)
-                                scheduleAutoClear(sha256Hex(data!!))
-                                dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { sha256Hex(data!!) }, "image", ev.blobId!!, nm, data!!.size.toLong(), imageMime, enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
-                                Notifications.notifyClip(this, ev.originDeviceId, "🖼 $nm", data)
-                            } else {
-                                // on-demand: thumbnail is cached, but let the user save it explicitly
-                                dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, "image", ev.blobId!!, nm, ev.size, imageMime, enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
-                                Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, imageMime, ev.enc != null, ev.enc?.alg.orEmpty(), data)
-                            }
-                            SyncState.lastEvent.value = "↓ image ${data!!.size / 1024}KB"
-                            DebugLog.i("received image ${data!!.size} bytes (onDemand=${ev.onDemand}, e2e=${ev.enc != null})")
-                        } else {
-                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, "image", ev.blobId!!, nm, ev.size, imageMime, enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
-                            Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, imageMime, ev.enc != null, ev.enc?.alg.orEmpty())
-                            DebugLog.w("inbound image: fetch/decrypt failed for ${ev.blobId}")
-                        }
-                    }
-                    ev.blobId != null && !ev.onDemand && ev.size in 1L..PREVIEW_CAP_BYTES -> {
-                        // Eager (≤ threshold) file of ANY type: fetch, decrypt, and put it
-                        // straight on the clipboard so it's immediately pasteable.
-                        ensureKey()
-                        var data = runCatching { blob?.get(ev.blobId!!) }.getOrNull()
-                        if (data != null && ev.enc != null) {
-                            val k = key
-                            data = if (k != null) runCatching { E2eCrypto.openAny(k, ev.enc!!.alg, data!!) }.getOrNull() else null
-                        }
-                        val nm = ev.name ?: "file"
-                        val kind = if (imageMime != null) "image" else "file"
-                        if (data != null) {
-                            runCatching { File(ClipCache.srcDir(this), ev.blobId!!.removePrefix("sha256:")).writeBytes(data!!); ClipCache.pruneSrc(this) }
-                            capture?.applyInboundFile(data!!, nm, settings.sensitiveMark)
-                            scheduleAutoClear(sha256Hex(data!!))
-                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256.ifEmpty { sha256Hex(data!!) }, kind, ev.blobId!!, nm, data!!.size.toLong(), ev.mime.firstOrNull() ?: "", enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
-                            Notifications.notifyClip(this, ev.originDeviceId, "📎 $nm", if (imageMime != null) data else null)
-                            SyncState.lastEvent.value = "↓ $nm → 클립보드"
-                            DebugLog.i("received file → clipboard: $nm (${data!!.size} bytes, e2e=${ev.enc != null})")
-                        } else {
-                            dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, ev.blobId!!, nm, ev.size, ev.mime.firstOrNull() ?: "", enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
-                            Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, ev.mime.firstOrNull() ?: "*/*", ev.enc != null, ev.enc?.alg.orEmpty())
-                            DebugLog.w("eager file fetch failed → downloadable: $nm")
-                        }
-                    }
-                    ev.blobId != null -> {
-                        // On-demand (> threshold): record as downloadable; fetched on tap.
-                        val nm = ev.name ?: "file"
-                        val kind = if (imageMime != null) "image" else "file"
-                        dao.insert(fileEntity(ev.id, "in", ev.originDeviceId, ev.sha256, kind, ev.blobId!!, nm, ev.size, ev.mime.firstOrNull() ?: "", enc = ev.enc != null, encAlg = ev.enc?.alg.orEmpty()))
-                        Notifications.notifyDownloadable(this, ev.originDeviceId, ev.blobId!!, nm, ev.mime.firstOrNull() ?: "*/*", ev.enc != null, ev.enc?.alg.orEmpty())
-                        SyncState.lastEvent.value = "↓ $nm (download)"
-                        DebugLog.i("received file metadata: $nm (${ev.size} bytes, onDemand=${ev.onDemand}, e2e=${ev.enc != null})")
-                    }
+                    ev.blobId != null -> receiveBlob(ev, imageMime)
                     else -> DebugLog.i("ignoring unsupported clip (mime=${ev.mime})")
                 }
                 dao.prune(300)
@@ -1108,9 +1105,10 @@ class SyncService : Service() {
         }
 
         /** Send a file already cached in clip-src/<sha> (used by the Share target). */
-        fun shareFile(ctx: Context, sha: String, name: String, mime: String, size: Long) {
+        fun shareFile(ctx: Context, sha: String, name: String, mime: String, size: Long, group: String? = null) {
             val i = Intent(ctx, SyncService::class.java).apply {
                 action = ACTION_SHARE_FILE
+                putExtra("group", group)
                 putExtra("sha", sha)
                 putExtra("name", name)
                 putExtra("mime", mime)

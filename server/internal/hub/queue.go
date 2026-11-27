@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"time"
+
 	"github.com/syaro/copysync/internal/config"
 	"github.com/syaro/copysync/internal/model"
 	"github.com/syaro/copysync/internal/protocol"
@@ -87,9 +89,21 @@ func (h *Hub) peekQueue(id model.DeviceID, after uint64, limit int) []queuedFram
 		h.log.Warn("peek queue failed", "device", id, "err", err)
 		return nil
 	}
+	// The age threshold is enforced HERE, at delivery: the housekeeping purge
+	// only runs every few minutes, so without this a device reconnecting just
+	// after an item expired still got it.
+	ttl := time.Duration(h.Settings().QueueItemTTLSeconds) * time.Second
+	now := h.now()
 	out := make([]queuedFrame, 0, len(items))
+	var stale []uint64
 	for _, it := range items {
-		b, err := protocol.Encode(protocol.TypeClip, it.Item.Event)
+		if ttl > 0 && now.Sub(it.Item.EnqueuedAt) > ttl {
+			stale = append(stale, it.Key)
+			continue
+		}
+		ev := it.Item.Event
+		ev.Queued = true // a replayed backlog item: receivers apply it quietly
+		b, err := protocol.Encode(protocol.TypeClip, ev)
 		if err != nil {
 			_ = h.store.AckQueueItems(id, []uint64{it.Key})
 			continue
@@ -100,6 +114,14 @@ func (h *Hub) peekQueue(id model.DeviceID, after uint64, limit int) []queuedFram
 				h.log.Warn("ack queue item failed", "device", id, "key", key, "err", err)
 			}
 		}}})
+	}
+	if len(stale) > 0 {
+		_ = h.store.AckQueueItems(id, stale)
+		h.log.Info("dropped stale queued clips at delivery", "device", id, "dropped", len(stale), "ttl", ttl)
+		if len(out) == 0 && len(items) == limit {
+			// A whole page was stale: keep paging (the caller stops on an empty page).
+			return h.peekQueue(id, items[len(items)-1].Key, limit)
+		}
 	}
 	return out
 }

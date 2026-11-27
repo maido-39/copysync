@@ -33,6 +33,8 @@ class ShareActivity : ComponentActivity() {
         }
         val ctx = applicationContext
         Toast.makeText(this, "CopySync: sending ${uris.size} item(s)…", Toast.LENGTH_SHORT).show()
+        // Several items shared at once are ONE copy: the receiver pastes them together.
+        val group = if (uris.size > 1) java.util.UUID.randomUUID().toString() else null
         thread {
             for (uri in uris) {
                 val b = SourceCache.cache(ctx, uri)
@@ -43,7 +45,7 @@ class ShareActivity : ComponentActivity() {
                     runOnUiThread { Toast.makeText(ctx, "공유된 항목을 읽을 수 없습니다", Toast.LENGTH_SHORT).show() }
                     continue
                 }
-                SyncService.shareFile(ctx, b.sha, b.name, b.mime, b.size)
+                SyncService.shareFile(ctx, b.sha, b.name, b.mime, b.size, group)
             }
             runOnUiThread { finish() }
         }

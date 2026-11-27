@@ -144,6 +144,14 @@ type ClipEvent struct {
 	Sha256       string   `json:"sha256"`
 	Targets      Targets  `json:"targets"`
 	Enc          *EncMeta `json:"enc,omitempty"`
+	// Group ties the clips of ONE copy together (several files / a folder): a
+	// receiver puts every member of a group on its clipboard at once instead of
+	// letting each file overwrite the previous one. Empty for single clips.
+	Group string `json:"group,omitempty"`
+	// Queued is set by the SERVER on clips delivered from the offline queue (a
+	// backlog replayed on reconnect), so receivers can apply them quietly
+	// instead of raising one notification per stale clip. Ignored on ingest.
+	Queued bool `json:"queued,omitempty"`
 }
 
 // QueueItem is a clip held for a device that was offline when it was sent.

@@ -26,15 +26,28 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		BlobMaxBytes:           100 * 1024 * 1024,      // 100 MiB
 		OnDemandThresholdBytes: 5 * 1024 * 1024,        // 5 MiB
 		BlobStoreCapBytes:      5 * 1024 * 1024 * 1024, // 5 GiB
-		QueueDepthPerDevice:    200,
-		QueueItemTTLSeconds:    72 * 3600,
-		BlobTTLSeconds:         72 * 3600,
-		E2EEnabled:             false,
-		AllowServerBroadcast:   true,
-		SessionTTLSeconds:      12 * 3600,
-		PairingCodeTTLSeconds:  5 * 60,
-		Pools:                  []string{"default"},
-		TokenRotateDays:        0, // opt-in; admin enables in Settings
+		// Offline backlog thresholds (count + age). A device back after a long
+		// absence gets at most the newest 20 clips of the last hour, not three
+		// days of everything — older ones are dropped at enqueue/delivery time.
+		QueueDepthPerDevice:   20,
+		QueueItemTTLSeconds:   3600,
+		BlobTTLSeconds:        72 * 3600,
+		E2EEnabled:            false,
+		AllowServerBroadcast:  true,
+		SessionTTLSeconds:     12 * 3600,
+		PairingCodeTTLSeconds: 5 * 60,
+		Pools:                 []string{"default"},
+		TokenRotateDays:       0, // opt-in; admin enables in Settings
+	}
+}
+
+// MigrateLegacyQueueDefaults replaces the pre-2026-11 offline-queue defaults
+// (200 clips / 72 h — far too long a backlog) with the current ones, but only
+// when BOTH still equal the old defaults, i.e. the admin never customised them.
+func (s *RuntimeSettings) MigrateLegacyQueueDefaults() {
+	if s.QueueDepthPerDevice == 200 && s.QueueItemTTLSeconds == 72*3600 {
+		d := DefaultRuntimeSettings()
+		s.QueueDepthPerDevice, s.QueueItemTTLSeconds = d.QueueDepthPerDevice, d.QueueItemTTLSeconds
 	}
 }
 

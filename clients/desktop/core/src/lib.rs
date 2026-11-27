@@ -19,6 +19,7 @@ pub mod pinning;
 pub mod privacy;
 pub mod telemetry;
 pub mod protocol;
+pub mod update;
 pub mod ws;
 
 pub use config::Config;

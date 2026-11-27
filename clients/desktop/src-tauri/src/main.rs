@@ -656,6 +656,16 @@ fn main() {
             if let Some(cfg) = loaded {
                 start_sync(app.handle(), cfg);
             }
+            // Self-update from the paired server's release channel (this exe only).
+            {
+                let handle = app.handle().clone();
+                let apps = vec![("copysync-desktop".to_string(), std::env::current_exe().unwrap_or_default())];
+                tauri::async_runtime::spawn(copysync_core::update::run_loop(cfg_path.clone(), apps, move |v| {
+                    let _ = handle.notification().builder().title("CopySync").body(format!("새 버전 {v} 설치됨 — 재시작합니다")).show();
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    handle.restart();
+                }));
+            }
 
             // System tray: left-click opens the window; menu has 열기 / 풀 전환 / 종료.
             let tray = TrayIconBuilder::new()

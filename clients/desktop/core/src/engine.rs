@@ -177,13 +177,18 @@ impl Drop for Hold {
 #[derive(Default)]
 struct OfflineStash {
     n: u64,
-    text: Option<(u64, Cmd)>,
-    image: Option<(u64, Cmd)>,
-    files: Option<(u64, Cmd)>,
+    text: Option<(u64, Instant, Cmd)>,
+    image: Option<(u64, Instant, Cmd)>,
+    files: Option<(u64, Instant, Cmd)>,
     pool: Option<Cmd>,
-    ui: VecDeque<Cmd>,
+    ui: VecDeque<(u64, Instant, Cmd)>,
     dropped: usize,
 }
+
+/// Time threshold for replaying clips made while disconnected: a copy older
+/// than this is stale by the time we are back and is not sent (count is already
+/// bounded: one per kind + [`OfflineStash::MAX_UI`] explicit sends).
+const OFFLINE_MAX_AGE: Duration = Duration::from_secs(3600);
 
 impl OfflineStash {
     const MAX_UI: usize = 16;
@@ -191,6 +196,7 @@ impl OfflineStash {
     fn push(&mut self, c: Cmd) {
         self.n += 1;
         let n = self.n;
+        let now = Instant::now();
         let slot = match &c {
             Cmd::LocalText { .. } => &mut self.text,
             Cmd::LocalImage(_) => &mut self.image,
@@ -200,7 +206,7 @@ impl OfflineStash {
                 return;
             }
             Cmd::SendText(_) | Cmd::SendFile(_) => {
-                self.ui.push_back(c);
+                self.ui.push_back((n, now, c));
                 if self.ui.len() > Self::MAX_UI {
                     self.ui.pop_front();
                     self.dropped += 1;
@@ -208,7 +214,7 @@ impl OfflineStash {
                 return;
             }
         };
-        if slot.replace((n, c)).is_some() {
+        if slot.replace((n, now, c)).is_some() {
             self.dropped += 1;
         }
     }
@@ -223,17 +229,24 @@ impl OfflineStash {
 
     /// Everything worth replaying, in arrival order (pool change first).
     fn drain(&mut self) -> Vec<Cmd> {
-        let mut clips: Vec<(u64, Cmd)> = [self.text.take(), self.image.take(), self.files.take()]
+        self.drain_aged(OFFLINE_MAX_AGE)
+    }
+
+    fn drain_aged(&mut self, max_age: Duration) -> Vec<Cmd> {
+        let mut clips: Vec<(u64, Instant, Cmd)> = [self.text.take(), self.image.take(), self.files.take()]
             .into_iter()
             .flatten()
+            .chain(self.ui.drain(..))
             .collect();
-        clips.sort_by_key(|(n, _)| *n);
+        let before = clips.len();
+        clips.retain(|(_, at, _)| at.elapsed() < max_age);
+        let stale = before - clips.len();
+        clips.sort_by_key(|(n, _, _)| *n);
         let mut out: Vec<Cmd> = Vec::new();
         out.extend(self.pool.take());
-        out.extend(clips.into_iter().map(|(_, c)| c));
-        out.extend(self.ui.drain(..));
-        if self.dropped > 0 {
-            dlog!("engine", "offline stash: replaying {} cmd(s), {} superseded while disconnected", out.len(), self.dropped);
+        out.extend(clips.into_iter().map(|(_, _, c)| c));
+        if self.dropped > 0 || stale > 0 {
+            dlog!("engine", "offline stash: replaying {} cmd(s), {} superseded, {stale} older than {}s dropped", out.len(), self.dropped, max_age.as_secs());
         }
         self.n = 0;
         self.dropped = 0;
@@ -406,6 +419,18 @@ struct Actor {
     pending_uploads: Vec<BlobResult>,
     /// Text clips sent but not yet acked by the server (re-sent on reconnect).
     pending_acks: VecDeque<(Instant, ClipEvent)>,
+    /// Inbound multi-file copies being assembled, by `ClipEvent.group`: every
+    /// member is added to ONE clipboard file list instead of each file
+    /// replacing the previous one.
+    inbound_groups: HashMap<String, InboundGroup>,
+}
+
+/// One inbound multi-file copy: the clipboard entries so far (top-level files
+/// and folders) and where each top-level folder was materialised.
+struct InboundGroup {
+    at: Instant,
+    entries: Vec<String>,
+    tops: HashMap<String, PathBuf>,
 }
 
 /// Per-connection limits the server advertises in `hello_ok`.
@@ -508,6 +533,63 @@ fn file_name(path: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("file")
         .to_string()
+}
+
+/// Most files one copy may expand to (a folder walk); the rest are not sent.
+const MAX_GROUP_FILES: usize = 1000;
+
+/// Expand copied paths into `(absolute file, relative name)` pairs: a file keeps
+/// its base name, a folder contributes every regular file below it as
+/// `Folder/sub/file`. Symlinks are not followed. Returns `truncated` when the
+/// walk hit `max`.
+fn expand_paths(paths: &[String], max: usize) -> (Vec<(String, String)>, bool) {
+    let mut out = Vec::new();
+    for p in paths {
+        let path = Path::new(p);
+        let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
+        if !meta.is_dir() {
+            out.push((p.clone(), file_name(p)));
+        } else {
+            let mut stack = vec![(path.to_path_buf(), file_name(p))];
+            while let Some((dir, rel)) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                let mut kids: Vec<_> = rd.flatten().collect();
+                kids.sort_by_key(|e| e.file_name());
+                for e in kids {
+                    let Ok(ft) = e.file_type() else { continue };
+                    let child_rel = format!("{rel}/{}", e.file_name().to_string_lossy());
+                    if ft.is_dir() {
+                        stack.push((e.path(), child_rel));
+                    } else if ft.is_file() {
+                        out.push((e.path().to_string_lossy().into_owned(), child_rel));
+                    }
+                }
+            }
+        }
+        if out.len() >= max {
+            out.truncate(max);
+            return (out, true);
+        }
+    }
+    (out, false)
+}
+
+/// Sanitise an untrusted, `/`-separated relative name from a peer into path
+/// components that are safe to join under the downloads folder: no empty, `.`
+/// or `..` parts, no drive/ADS separators or characters Windows rejects.
+fn safe_components(name: &str) -> Vec<String> {
+    name.split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != "." && *c != "..")
+        .map(|c| {
+            let c: String = c
+                .chars()
+                .map(|ch| if ch.is_control() || "<>:\"|?*".contains(ch) { '_' } else { ch })
+                .collect();
+            let c = c.trim_end_matches(['.', ' ']).to_string();
+            if c.is_empty() { "_".to_string() } else { c }
+        })
+        .take(32)
+        .collect()
 }
 
 fn mime_of(path: &str) -> String {
@@ -1107,6 +1189,7 @@ pub async fn run(
         on_demand_order: VecDeque::new(),
         pending_uploads: Vec::new(),
         pending_acks: VecDeque::new(),
+        inbound_groups: HashMap::new(),
     };
     let mut attempt: u32 = 0;
     // Commands that arrived while disconnected (coalesced) and are replayed at
@@ -1323,17 +1406,16 @@ pub async fn run(
                                 a.spawn_image_clip(img, sha);
                             }
                             Some(Cmd::SendFile(p)) => {
-                                a.send_file_clip(&p);
+                                a.send_paths(&[p]);
                             }
                             Some(Cmd::LocalFiles(files)) => {
-                                for p in files {
-                                    // Skip a file we just placed on the clipboard from an inbound clip (echo).
-                                    if seen(&a.recent_files, &p) {
-                                        dlog!("send", "LocalFiles entry SKIPPED (echo) path={p}");
-                                        continue;
-                                    }
-                                    a.send_file_clip(&p);
-                                }
+                                // Skip a file we just placed on the clipboard from an inbound clip (echo).
+                                let fresh: Vec<String> = files.into_iter().filter(|p| {
+                                    let echo = seen(&a.recent_files, p);
+                                    if echo { dlog!("send", "LocalFiles entry SKIPPED (echo) path={p}"); }
+                                    !echo
+                                }).collect();
+                                a.send_paths(&fresh);
                             }
                             Some(Cmd::SetPool(name)) => {
                                 if ws::send(&mut sock, protocol::T_SET_POOL, &protocol::SetPool { pool: name.clone() }).await.is_err() { break 'inner "풀 설정 전송 실패".to_string(); }
@@ -1809,7 +1891,25 @@ fn spawn_image_clip(&mut self, img: Image, echo_sha: String) {
 /// under [`UPLOAD_SEM`]. On-demand files come back as a [`BlobResult::Advertise`]
 /// (the loop inserts the hold and sends the small advertisement frame); eager
 /// files are uploaded by the worker and come back as [`BlobResult::Upload`].
-fn send_file_clip(&mut self, path: &str) {
+/// Send what the user copied: files as-is, folders expanded into their files
+/// (relative names like `Folder/sub/a.txt`). Several entries share one `group`
+/// so the receiver pastes them together.
+fn send_paths(&mut self, paths: &[String]) {
+    let (entries, truncated) = expand_paths(paths, MAX_GROUP_FILES);
+    if truncated {
+        self.emit().notify("CopySync", &format!("파일이 너무 많아 처음 {MAX_GROUP_FILES}개만 보냅니다"));
+    }
+    let group = if entries.len() > 1 || entries.iter().any(|(_, rel)| rel.contains('/')) {
+        protocol::new_id()
+    } else {
+        String::new()
+    };
+    for (abs, rel) in entries {
+        self.send_file_clip(&abs, &rel, &group);
+    }
+}
+
+fn send_file_clip(&mut self, path: &str, name: &str, group: &str) {
     let emit = self.emit();
     let (threshold, blob_cap) = (self.limits.on_demand_threshold, self.limits.blob_cap);
     let p = Path::new(path);
@@ -1822,7 +1922,8 @@ fn send_file_clip(&mut self, path: &str) {
         }
     };
     let size = meta.len() as i64;
-    let name = file_name(path);
+    let name = name.to_string();
+    let group = group.to_string();
     let mime = mime_of(path);
     let kind = if mime.starts_with("image/") { "image" } else { "file" };
     if blob_cap > 0 && size > blob_cap {
@@ -1895,7 +1996,7 @@ fn send_file_clip(&mut self, path: &str) {
             let ev = ClipEvent {
                 id: protocol::new_id(), seq: seq_no, ts: protocol::now_ts(),
                 mime: vec![mime.clone()], name: name.clone(), blob_id: format!("sha256:{sha}"), size,
-                sha256: sha, on_demand: true, targets, enc: enc_meta,
+                sha256: sha, on_demand: true, targets, enc: enc_meta, group,
                 ..Default::default()
             };
             let _ = tx.send(BlobResult::Advertise {
@@ -1946,7 +2047,7 @@ fn send_file_clip(&mut self, path: &str) {
             let ev = ClipEvent {
                 id: protocol::new_id(), seq: seq_no, ts: protocol::now_ts(),
                 mime: vec![mime.clone()], name: name.clone(), blob_id, size,
-                sha256, targets, enc: enc_meta,
+                sha256, targets, enc: enc_meta, group,
                 ..Default::default()
             };
             dlog!("blob", "file upload: {payload_len}B payload seq={seq_no} streamed={}", matches!(src, EagerSrc::File { .. }));
@@ -2190,7 +2291,9 @@ fn handle_frame(&mut self, t: String, d: serde_json::Value) {
                         let (client, base, token) = self.blob_auth(&self.pull);
                         let tx = self.blob_tx.clone();
                         let key = self.key.clone();
-                        let is_image = ev.mime.first().map(|m| m.starts_with("image/")).unwrap_or(false);
+                        // A grouped image (one of several copied files) is pasted as a file,
+                        // so it is not decoded.
+                        let is_image = ev.group.is_empty() && ev.mime.first().map(|m| m.starts_with("image/")).unwrap_or(false);
                         // Large non-image files stream disk-to-disk (download →
                         // chunked decrypt → rename into Downloads); images must be
                         // decoded from memory anyway.
@@ -2436,21 +2539,40 @@ fn apply_blob(&mut self, ev: ClipEvent, prep: Prepared) {
         // see file_name() above), rejecting empty / "." / ".." and falling back to
         // the blob id. NOTE: a plain path.starts_with(downloads) guard is NOT enough
         // because Rust's Path does not normalize "..".
-        let blob_fallback = || ev.blob_id.trim_start_matches("sha256:").to_string();
-        let name = std::path::Path::new(&ev.name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .map(|s| s.to_string())
-            .unwrap_or_else(blob_fallback);
-        // Never clobber an existing file of the same name in the user's Downloads
-        // (a peer sending "report.pdf" silently overwrote the local one).
-        let path = unique_path(downloads, &name);
+        //
+        // A grouped clip may carry a relative path ("Folder/sub/a.txt", a copied
+        // folder): every component is sanitised by safe_components() and the
+        // folder is materialised once per group under a unique top-level name.
+        let mut parts = safe_components(&ev.name);
+        if parts.is_empty() {
+            parts.push(ev.blob_id.trim_start_matches("sha256:").to_string());
+        }
+        // Prune finished groups (a group is one copy; members arrive within seconds).
+        self.inbound_groups.retain(|_, g| g.at.elapsed() < Duration::from_secs(600));
+        let (path, entry) = if parts.len() > 1 && !ev.group.is_empty() {
+            let g = self.inbound_groups.entry(ev.group.clone()).or_insert_with(|| InboundGroup {
+                at: Instant::now(), entries: Vec::new(), tops: HashMap::new(),
+            });
+            let top = g.tops.entry(parts[0].clone()).or_insert_with(|| unique_path(downloads, &parts[0])).clone();
+            let mut p = top.clone();
+            for c in &parts[1..] {
+                p.push(c);
+            }
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            (p, top)
+        } else {
+            // Never clobber an existing file of the same name in the user's Downloads
+            // (a peer sending "report.pdf" silently overwrote the local one).
+            let p = unique_path(downloads, parts.last().expect("non-empty"));
+            (p.clone(), p)
+        };
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .map(|s| s.to_string())
-            .unwrap_or(name);
+            .unwrap_or_default();
         let len: usize = match body {
             Body::Mem(plain) => {
                 let _ = std::fs::write(&path, &plain);
@@ -2466,15 +2588,50 @@ fn apply_blob(&mut self, ev: ClipEvent, prep: Prepared) {
                 n as usize
             }
         };
-        if let Some(img) = image {
+        // Replayed offline backlog (server-marked): apply, but don't raise one
+        // toast per stale clip.
+        let quiet = ev.queued;
+        if !ev.group.is_empty() {
+            // One copy of several files / a folder: the clipboard holds ALL
+            // members received so far, so Ctrl+V pastes the whole set.
+            let e = entry.to_string_lossy().to_string();
+            let g = self.inbound_groups.entry(ev.group.clone()).or_insert_with(|| InboundGroup {
+                at: Instant::now(), entries: Vec::new(), tops: HashMap::new(),
+            });
+            let first = g.entries.is_empty();
+            if !g.entries.contains(&e) {
+                g.entries.push(e);
+            }
+            g.at = Instant::now();
+            let entries = g.entries.clone();
+            for e in &entries {
+                remember(&mut self.recent_files, e.clone());
+            }
+            if let Err(err) = clipboard::set_files(&entries) {
+                dlog!("recv", "apply file group to clipboard FAILED: {err}");
+                emit.error(format!("받은 파일 묶음 클립보드 적용 실패: {err}"));
+            } else {
+                dlog!("recv", "applied file group to clipboard: {} entr(ies), latest {}", entries.len(), path.to_string_lossy());
+            }
+            if first && !quiet {
+                let top = entry.file_name().and_then(|s| s.to_str()).unwrap_or(&name).to_string();
+                emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("📁 {top} 받는 중 (여러 파일)"));
+            }
+        } else if let Some(img) = image {
             remember(&mut self.recent_img, sha_hex(&img.rgba));
-            if let Err(e) = clipboard::set_image(&img) {
+            let p = path.to_string_lossy().to_string();
+            remember(&mut self.recent_files, p.clone());
+            // Picture AND file (Windows): pastes into Paint/Office/chat as an image
+            // and into Explorer as a file.
+            if let Err(e) = clipboard::set_image_and_file(&img, &p) {
                 dlog!("recv", "apply image to clipboard FAILED (RDP contention?): {e}");
                 emit.error(format!("받은 이미지 클립보드 적용 실패(RDP 경합?): {e}"));
             } else {
                 dlog!("recv", "applied image to clipboard: {name} ({len}B)");
             }
-            emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("🖼 {name} · {}", human(len)));
+            if !quiet {
+                emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("🖼 {name} · {}", human(len)));
+            }
         } else {
             // Put the received file on the clipboard so Ctrl+V pastes it. This
             // applies to on-demand transfers too: by the time apply_blob runs the
@@ -2490,7 +2647,9 @@ fn apply_blob(&mut self, ev: ClipEvent, prep: Prepared) {
             } else {
                 dlog!("recv", "applied file to clipboard: {}", path.to_string_lossy());
             }
-            emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("📎 {name} · {}", human(len)));
+            if !quiet {
+                emit.notify(&clip_origin_name(state, &ev.origin_device), &format!("📎 {name} · {}", human(len)));
+            }
         }
         add_history(hist, &ev.ts, ev.kind(), &ev.origin_device, "in", &path.to_string_lossy(),
             ev.mime.first().map(|s| s.as_str()).unwrap_or(""), len as i64, &ev.blob_id, &name);
@@ -2577,7 +2736,9 @@ fn handle_incoming_text(&mut self, ev: ClipEvent) {
         // Received password-like clip: purge from local history after the TTL.
         schedule_purge(hist.clone(), row, self.cfg.sensitive_ttl_secs);
     }
-    emit.notify(&clip_origin_name(state, &ev.origin_device), &preview(&text));
+    if !ev.queued {
+        emit.notify(&clip_origin_name(state, &ev.origin_device), &preview(&text));
+    }
     emit.clip(serde_json::json!({"direction":"in","kind":"text","text":text,"origin":ev.origin_device}));
 }
 }
@@ -2637,6 +2798,55 @@ fn add_history(
 }
 
 const HISTORY_MAX_ROWS: i64 = 2000;
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn safe_components_strip_traversal_and_windows_specials() {
+        assert_eq!(safe_components("Folder/sub/a.txt"), vec!["Folder", "sub", "a.txt"]);
+        assert_eq!(safe_components("../../etc/passwd"), vec!["etc", "passwd"]);
+        assert_eq!(safe_components("/abs\\..\\x"), vec!["abs", "x"]);
+        assert_eq!(safe_components("C:/Windows/evil.dll"), vec!["C_", "Windows", "evil.dll"]);
+        assert_eq!(safe_components("a:b?.txt"), vec!["a_b_.txt"]);
+        assert_eq!(safe_components("trail. /x"), vec!["trail", "x"]);
+        assert!(safe_components("./..//").is_empty());
+    }
+
+    #[test]
+    fn expand_paths_walks_folders_with_relative_names() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().join("Proj");
+        std::fs::create_dir_all(top.join("src/deep")).unwrap();
+        std::fs::write(top.join("a.txt"), b"a").unwrap();
+        std::fs::write(top.join("src/b.rs"), b"b").unwrap();
+        std::fs::write(top.join("src/deep/c.md"), b"c").unwrap();
+        let lone = d.path().join("lone.bin");
+        std::fs::write(&lone, b"x").unwrap();
+        let (got, trunc) = expand_paths(&[top.to_string_lossy().into(), lone.to_string_lossy().into()], 100);
+        assert!(!trunc);
+        let mut rels: Vec<&str> = got.iter().map(|(_, r)| r.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, vec!["Proj/a.txt", "Proj/src/b.rs", "Proj/src/deep/c.md", "lone.bin"]);
+        let (cut, trunc) = expand_paths(&[top.to_string_lossy().into()], 2);
+        assert!(trunc && cut.len() == 2);
+    }
+
+    #[test]
+    fn offline_stash_drops_stale_and_keeps_newest_per_kind() {
+        let mut st = OfflineStash::default();
+        st.push(Cmd::LocalText { text: "old".into(), html: None });
+        st.push(Cmd::LocalText { text: "new".into(), html: None });
+        st.push(Cmd::SendText("ui".into()));
+        let out = st.drain_aged(Duration::from_secs(3600));
+        assert_eq!(out.len(), 2, "one text (newest) + one UI send");
+        assert!(matches!(&out[0], Cmd::LocalText { text, .. } if text == "new"));
+        st.push(Cmd::LocalText { text: "stale".into(), html: None });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(st.drain_aged(Duration::from_millis(10)).is_empty(), "older than the window → dropped");
+    }
+}
 
 #[cfg(test)]
 mod rdp_tests {

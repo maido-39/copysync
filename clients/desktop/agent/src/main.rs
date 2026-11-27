@@ -1020,6 +1020,29 @@ fn run_serve() -> Result<()> {
         })?;
         // Background telemetry uploader (default ON; opt-out via Config::telemetry).
         tokio::spawn(telemetry_uploader());
+        // Self-update from the paired server's release channel: the agent updates
+        // itself AND the GUI next to it (one consistent pair), tells a running GUI
+        // to relaunch, then restarts.
+        {
+            let events = engine.events.clone();
+            let apps = vec![
+                ("copysync-agent".to_string(), std::env::current_exe().unwrap_or_default()),
+                ("copysync-gui".to_string(), copysync_core::update::sibling_app("copysync-gui")),
+            ];
+            tokio::spawn(copysync_core::update::run_loop(config_path(), apps, move |v| {
+                dlog(&format!("update {v} installed — restarting"));
+                tlog("info", format!("updated to {v}"));
+                let _ = notify_rust::Notification::new()
+                    .summary("CopySync")
+                    .body(&format!("새 버전 {v} 설치됨 — 재시작합니다"))
+                    .show();
+                let _ = events.send(Event::Updated { version: v.to_string() });
+                std::thread::sleep(std::time::Duration::from_millis(800)); // let the event flush
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(copysync_ipc::socket_path());
+                copysync_ipc::relaunch_and_exit();
+            }));
+        }
         // Graceful stop on Ctrl-C / SIGTERM: remove the IPC socket file (Unix) so
         // the next start does not have to go through stale-socket reclaim.
         tokio::spawn(async {

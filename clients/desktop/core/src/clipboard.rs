@@ -229,9 +229,17 @@ pub fn get_files() -> Option<Vec<String>> {
     }
 }
 
+/// Linux (`text/uri-list` / GNOME/KDE copied-files) and macOS file copies, via
+/// arboard's file-list support.
 #[cfg(not(windows))]
 pub fn get_files() -> Option<Vec<String>> {
-    None
+    let files = with_clipboard("get_files", |c| c.get().file_list()).ok()?;
+    let v: Vec<String> = files.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
 }
 
 /// Clipboard change counter (Windows `GetClipboardSequenceNumber`); None elsewhere.
@@ -328,8 +336,39 @@ pub fn set_files(paths: &[String]) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn set_files(_paths: &[String]) -> Result<()> {
+pub fn set_files(paths: &[String]) -> Result<()> {
+    with_clipboard("set_files", |c| c.set().file_list(paths))
+}
+
+/// Put a received image on the clipboard as BOTH a picture and a file, so it
+/// pastes natively everywhere: Paint/Office/chat apps take the PNG/bitmap,
+/// Explorer takes the file (CF_HDROP). Windows only — elsewhere one clipboard
+/// owner can't offer both through arboard, so the picture wins.
+#[cfg(windows)]
+pub fn set_image_and_file(img: &Image, file: &str) -> Result<()> {
+    use clipboard_win::raw;
+    let png = encode_png(img)?;
+    // CF_BITMAP from a 24-bit BMP (Windows synthesises CF_DIB/CF_DIBV5 from it);
+    // the PNG format above it keeps the alpha channel for apps that read PNG.
+    let rgb = image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.rgba.clone())
+            .ok_or_else(|| anyhow::anyhow!("image dimensions do not match buffer"))?,
+    )
+    .to_rgb8();
+    let mut bmp = std::io::Cursor::new(Vec::new());
+    rgb.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+    let _clip = open_win("set_image_and_file")?;
+    raw::empty().map_err(|e| anyhow::anyhow!("empty clipboard: {e}"))?;
+    if let Some(f) = raw::register_format("PNG") {
+        raw::set_without_clear(f.get(), &png).map_err(|e| anyhow::anyhow!("set PNG: {e}"))?;
+    }
+    raw::set_bitmap(&bmp.into_inner()).map_err(|e| anyhow::anyhow!("set CF_BITMAP: {e}"))?;
+    raw::set_file_list(&[file]).map_err(|e| anyhow::anyhow!("set CF_HDROP: {e}"))?;
     Ok(())
+}
+#[cfg(not(windows))]
+pub fn set_image_and_file(img: &Image, _file: &str) -> Result<()> {
+    set_image(img)
 }
 
 pub fn set_image(img: &Image) -> Result<()> {

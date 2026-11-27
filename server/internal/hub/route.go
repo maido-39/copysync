@@ -11,6 +11,7 @@ import (
 // relay vs. offline queueing, and the ack disposition.
 
 func (h *Hub) handleRoute(ev model.ClipEvent) RouteResult {
+	ev.Queued = false // server-set on queue delivery only; never trust a client's
 	// BlobID is client-controlled, gets persisted (SetBlobACL), and is later used
 	// by the blob GC as a filesystem path component. Reject anything that is not
 	// a well-formed content address before it reaches any of that: a short id

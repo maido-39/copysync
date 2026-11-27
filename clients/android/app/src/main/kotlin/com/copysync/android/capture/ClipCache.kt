@@ -33,6 +33,21 @@ object ClipCache {
         }
     }
 
+    /** [prune] over every file below [root] (clip-out keeps one sub-dir per copy);
+     *  emptied sub-directories are removed. */
+    fun pruneTree(root: File, cap: Long) {
+        val files = root.walkTopDown().filter { it.isFile }.toList()
+        var total = files.sumOf { it.length() }
+        if (total > cap) {
+            for (f in files.sortedBy { it.lastModified() }) {
+                if (total <= cap) break
+                total -= f.length()
+                f.delete()
+            }
+        }
+        root.listFiles()?.filter { it.isDirectory && it.list()?.isEmpty() == true }?.forEach { it.delete() }
+    }
+
     fun pruneSrc(ctx: Context) = prune(srcDir(ctx), SRC_CAP_BYTES)
-    fun pruneOut(ctx: Context) = prune(outDir(ctx), OUT_CAP_BYTES)
+    fun pruneOut(ctx: Context) = pruneTree(outDir(ctx), OUT_CAP_BYTES)
 }

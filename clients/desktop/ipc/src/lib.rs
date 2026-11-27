@@ -231,6 +231,9 @@ pub enum Event {
     Reconnect { info: String },
     Notify { title: String, body: String },
     Cliplog { msg: String },
+    /// The agent installed a new release (its own and the GUI's executables)
+    /// and is restarting; a running GUI should relaunch to pick it up.
+    Updated { version: String },
 }
 
 /// Everything the agent writes to a client, tagged so replies and pushed events
@@ -250,3 +253,41 @@ impl Outbound {
         s
     }
 }
+
+/// Start this program again (same arguments) after a short delay — so the
+/// single-instance lock / IPC endpoint is free by then — and exit now.
+pub fn relaunch_and_exit() -> ! {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let quoted: Vec<String> = std::iter::once(exe.to_string_lossy().into_owned())
+            .chain(args)
+            .map(|a| format!("\"{}\"", a.replace('"', "")))
+            .collect();
+        // `ping` as a sleep: `timeout` refuses to run without a console.
+        let _ = std::process::Command::new("cmd.exe")
+            .raw_arg(format!("/C ping -n 3 127.0.0.1 >NUL & start \"\" {}", quoted.join(" ")))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 2; exec \"$0\" \"$@\"")
+            .arg(&exe)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    std::process::exit(0)
+}
+
