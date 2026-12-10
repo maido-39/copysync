@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "copysync-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "copysync-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "copysync-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "copysync-core",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "copysync-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "auto-launch",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "copysync-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "interprocess",
  "libc",
